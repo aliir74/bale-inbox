@@ -214,20 +214,20 @@ class Store:
             )
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Database version {version} is not supported")
-        self._tidied = -1
+        self._cleared = True  # message text was cleared since the last tidy
 
     def close(self) -> None:
         self._db.close()
 
     def tidy(self) -> None:
-        """Rewrite the file if anything changed.
+        """Rewrite the file if message text was cleared.
 
         secure_delete alone is not enough: SQLite can leave a copy of cleared text in the
         unused part of a page when it moves rows between pages.
         """
-        if self._db.total_changes != self._tidied:
+        if self._cleared:
             self._db.execute("VACUUM")
-            self._tidied = self._db.total_changes
+            self._cleared = False
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -389,6 +389,7 @@ class Store:
 
     def ignore(self, conversation_id: int) -> bool:
         """Opt out. Anything not delivered yet, in either direction, is dropped."""
+        self._cleared = True
         with self.transaction():
             changed = self._run(
                 "UPDATE conversations SET state = 'ignored', nonce = ?, dirty = 0,"
@@ -546,6 +547,7 @@ class Store:
         return item.attempts + 1
 
     def mark_delivered(self, item: Queued, topic_id: int, telegram_ids: list[int]) -> None:
+        self._cleared = True
         with self.transaction():
             self._run(
                 "UPDATE messages SET state = 'delivered', payload = NULL"
@@ -677,6 +679,7 @@ class Store:
         )
 
     def mark_sent(self, outbox_id: int, date: int, me: int) -> None:
+        self._cleared = True
         with self.transaction():
             item = self.outgoing(outbox_id)
             if not item or item.state == "sent" or item.conversation_id is None:
@@ -745,6 +748,7 @@ class Store:
 
     def cancel(self, outbox_id: int, reason: str) -> bool:
         """Drop a message that was never attempted, or give up on a failed one."""
+        self._cleared = True
         return bool(
             self._run(
                 "UPDATE outbox SET state = 'cancelled', show = 'cancelled', error = ?, text = '',"
@@ -757,6 +761,7 @@ class Store:
 
     def edit_queued(self, outbox_id: int, text: str, file: dict[str, Any] | None) -> bool:
         """Replace a message that has not been attempted yet."""
+        self._cleared = True
         return bool(
             self._run(
                 "UPDATE outbox SET text = ?, file = ?, uploaded = NULL"

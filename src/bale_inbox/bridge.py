@@ -88,8 +88,9 @@ class Bridge:
 
     async def run(self) -> None:
         self._media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for leftover in self._media_dir.iterdir():
-            leftover.unlink()
+        for pattern in ("in-*", "out-*"):  # only this bridge's own unfinished transfers
+            for leftover in self._media_dir.glob(pattern):
+                leftover.unlink()
         self.store.recover()
         self.store.tidy()
         self.store.baseline()

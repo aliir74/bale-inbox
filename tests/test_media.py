@@ -221,6 +221,15 @@ async def test_owner_media_waits_for_bale(world):
     assert len(world.bale.sends) == 1 and world.telegram.notes() == []
 
 
+async def test_start_removes_only_its_own_leftovers(world):
+    media = world.dir / "media"
+    media.mkdir()
+    for name in ("in-1-5", "out-3", "holiday.jpg"):
+        (media / name).write_bytes(b"x")
+    await world.start()
+    assert [p.name for p in media.iterdir()] == ["holiday.jpg"]
+
+
 async def test_lost_answer_after_a_photo_does_not_send_it_twice(world):
     await world.start()
     topic = await world.sync(SARA, "Sara")

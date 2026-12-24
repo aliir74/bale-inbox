@@ -77,7 +77,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - **Names reach Telegram before you choose.** The topic is named after the person or group. Message text and media are not copied before Sync.
 - **The Bale client is unofficial.** The bridge uses [aiobale](https://github.com/aminmadaniofficial/aiobale), pinned to one commit. Bale could limit or block an account that uses it.
 - **`session.bale` gives full access to your Bale account**, and the bot token gives access to the bot chat. Never share or commit `~/.bale-inbox`. To revoke access, end the linked device in Bale and reset the token in BotFather.
-- **Stored on the Mac:** ids, dates, names, choices and queues. Message text is cleared after delivery, and the database is rewritten every few minutes so that no trace stays in the file. The text of a failed message stays until you dismiss it. Media files are deleted after each transfer. The bridge writes no message text to its log.
+- **Stored on the Mac:** ids, dates, names, choices and queues. Message text is cleared after delivery, and the database file is rewritten within minutes so that no trace stays in it. The text of a failed message stays until you dismiss it. Media files are deleted after each transfer. The bridge writes no message text to its log.
 - **Anyone who can use your Telegram account can write from your Bale account** in synced chats.
 
 ## Limits
@@ -87,6 +87,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Stickers, polls and other special types are announced but not copied, and cannot be sent.
 - The first Sync and a long outage copy at most `CATCH_UP_LIMIT` messages for each chat.
 - Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale.
+- Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start, or after Sync on an ignored chat, are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
 - If the Mac stops in the moment between showing a Bale message and recording it, that message can appear twice in Telegram.
 

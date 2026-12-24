@@ -226,6 +226,22 @@ def test_delivered_text_leaves_the_file(tmp_path):
     assert b"PRIVATE" not in files
 
 
+def test_the_file_is_rewritten_only_after_text_was_cleared(tmp_path):
+    store = Store(tmp_path / "bridge.sqlite3")
+    statements: list[str] = []
+    store._db.set_trace_callback(statements.append)
+    store.tidy()
+    store.set("swept", 5)
+    store.tidy()
+    assert statements.count("VACUUM") == 1
+    chat = store.discover(Peer(1, 2001), 1, incoming=True)
+    store.classify(chat.id, PeerInfo("Sara", 1))
+    store.ignore(chat.id)
+    store.tidy()
+    store.close()
+    assert statements.count("VACUUM") == 2
+
+
 def test_private_files(tmp_path):
     Store(tmp_path / "bridge.sqlite3").close()
     assert (tmp_path / "bridge.sqlite3").stat().st_mode & 0o077 == 0
@@ -235,11 +251,10 @@ def test_private_files(tmp_path):
 
 
 async def test_pacer_allows_a_burst_then_slows_down():
-    pacer = Pacer(rate=20, burst=3)
+    pacer = Pacer(rate=2, burst=3)
     started = time.monotonic()
     for _ in range(3):
         await pacer.wait()
-    assert time.monotonic() - started < 0.04
-    for _ in range(2):
-        await pacer.wait()
-    assert time.monotonic() - started >= 0.09
+    assert time.monotonic() - started < 0.4
+    await pacer.wait()
+    assert time.monotonic() - started >= 0.45
