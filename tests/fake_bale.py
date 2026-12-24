@@ -73,6 +73,9 @@ class FakeBale:
     lose_answers: int = 0  # store the message, then drop the connection without an answer
     lose_requests: int = 0  # drop the connection before the message is stored
     refuse: tuple[int, str] | None = None
+    empty_answers: int = 0  # answer without storing the message, saying neither yes nor no
+    hidden: set[int] = field(default_factory=set)  # message ids that history does not show yet
+    refuse_history: dict[Peer, tuple[int, str]] = field(default_factory=dict)
     gates: dict[str, asyncio.Event] = field(default_factory=dict)  # requests that must wait
     url: str = ""
 
@@ -205,8 +208,11 @@ class FakeBale:
 
     async def _LoadHistory(self, body: Message, _) -> dict:
         peer = Peer(body.sub(1).int(1), body.sub(1).int(2))
+        if refusal := self.refuse_history.get(peer):
+            return {1: {1: refusal[0], 2: refusal[1]}}
         before, limit = body.int(2), body.int(5)
-        found = [m for m in self.chats.get(peer, []) if before < 0 or m.date < before][-limit:]
+        visible = [m for m in self.chats.get(peer, []) if m.id not in self.hidden]
+        found = [m for m in visible if before < 0 or m.date < before][-limit:]
         rows = []
         for m in reversed(found):
             row = {1: m.sender, 2: m.id, 3: m.date, 4: m.content}
@@ -236,6 +242,9 @@ class FakeBale:
         if self.lose_requests:
             self.lose_requests -= 1
             return None
+        if self.empty_answers:
+            self.empty_answers -= 1
+            return {}
         if self.refuse:
             return {1: {1: self.refuse[0], 2: self.refuse[1]}}
         peer = Peer(body.sub(1).int(1), body.sub(1).int(2))
@@ -246,7 +255,8 @@ class FakeBale:
                 1: {1: quoted.int(2)}, 3: 0, 4: quoted.sub(3).int(1), 5: text(""), 6: {1: 1, 2: 1},
             }  # fmt: skip
         self.chats.setdefault(peer, []).append(stored)
-        await self.announce(peer, stored)  # Bale reports the send before it answers
+        if self.push:
+            await self.announce(peer, stored)  # Bale reports the send before it answers
         if self.lose_answers:
             self.lose_answers -= 1
             return None

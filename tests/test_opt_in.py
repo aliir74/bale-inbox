@@ -111,6 +111,32 @@ async def test_the_choice_can_change(world):
     assert world.telegram.topic("Sara") == topic
 
 
+async def test_ignore_then_sync_leaves_the_first_message_on_bale(world):
+    await world.start()
+    await world.bale.write(SARA, SARA.id, SECRET)
+    await eventually(lambda: world.telegram.panel("Sara"))
+    world.telegram.press(world.telegram.panel("Sara"), "Ignore")
+    await eventually(lambda: world.telegram.panel("Sara").text.startswith("Ignored"))
+    world.telegram.press(world.telegram.panel("Sara"), "Sync from now on")
+    await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
+    await world.quiet()
+    assert SECRET not in world.telegram.everything()
+
+
+async def test_a_deleted_list_is_sent_again(world):
+    await world.start()
+    await world.bale.write(SARA, SARA.id, "one")
+    await eventually(lambda: world.telegram.panel("Sara"))
+    lists = lambda: [m for m in world.telegram.shown.values() if "✅ synced" in m.text]  # noqa: E731
+    world.telegram.send(None, "/chats")
+    old = (await eventually(lists))[0]
+    await eventually(lambda: world.store.get("list_id") == str(old.id))
+    del world.telegram.shown[old.id]
+    world.telegram.press(old, "Sync: Sara", date=0)
+    await eventually(lists)
+    assert world.store.by_peer(SARA).state == "pending"
+
+
 async def test_choice_by_command_and_from_the_list(world):
     await world.start()
     await world.bale.write(SARA, SARA.id, "one")

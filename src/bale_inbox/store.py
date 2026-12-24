@@ -3,8 +3,8 @@
 Two rules hold throughout:
 
 * Message text is stored only for enabled chats, and only until it is delivered.
-* An outbox row carries its own destination, copied from the topic's chat when the owner
-  pressed Send, and is checked against that chat again before it is sent.
+* An outbox row carries its own destination and the chat's epoch, copied when the owner
+  pressed Send. Both are checked against the chat again before it is sent.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -41,6 +41,9 @@ CREATE TABLE conversations (
     heard INTEGER NOT NULL DEFAULT 0,     -- newest Bale date announced in this chat
     trim_own INTEGER NOT NULL DEFAULT 1,  -- skip own messages before the first incoming one
     dirty INTEGER NOT NULL DEFAULT 0,     -- history has something new; counts requests
+    floor INTEGER NOT NULL,               -- messages before this date are never copied
+    hidden_before INTEGER NOT NULL DEFAULT 0,  -- the chat was ignored until this date
+    epoch INTEGER NOT NULL DEFAULT 0,     -- counts decisions; work from an older one is void
     nonce TEXT NOT NULL,                  -- changes with every decision, so old buttons die
     topic_id INTEGER UNIQUE,
     panel_id INTEGER,                     -- the message with the buttons
@@ -59,6 +62,7 @@ CREATE TABLE messages (
     state TEXT NOT NULL CHECK (state IN ('queued', 'delivered', 'skipped')),
     payload TEXT,                         -- cleared on delivery
     attempts INTEGER NOT NULL DEFAULT 0,
+    progress INTEGER NOT NULL DEFAULT 0,  -- how much of a long message Telegram already has
     PRIMARY KEY (conversation_id, bale_id)
 );
 CREATE INDEX messages_queue ON messages (conversation_id, date) WHERE state = 'queued';
@@ -76,6 +80,7 @@ CREATE TABLE outbox (
     telegram_id INTEGER NOT NULL UNIQUE,  -- one Telegram message is sent at most once
     topic_id INTEGER,
     conversation_id INTEGER REFERENCES conversations (id),
+    epoch INTEGER,
     peer_type INTEGER,
     peer_id INTEGER,
     bale_id INTEGER UNIQUE,               -- chosen before the first attempt, never changed
@@ -86,7 +91,9 @@ CREATE TABLE outbox (
     uploaded TEXT,
     reply_to INTEGER,
     first_attempt INTEGER,
-    attempts INTEGER NOT NULL DEFAULT 0,
+    last_attempt INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,  -- sends that did not succeed
+    checks INTEGER NOT NULL DEFAULT 0,    -- lookups in history since the last attempt
     not_before REAL NOT NULL DEFAULT 0,
     error TEXT NOT NULL DEFAULT '',
     note_id INTEGER,
@@ -113,6 +120,9 @@ class Conversation:
     heard: int
     trim_own: int
     dirty: int
+    floor: int
+    hidden_before: int
+    epoch: int
     nonce: str
     topic_id: int | None
     panel_id: int | None
@@ -137,6 +147,7 @@ class Queued:
     state: str
     payload: str | None
     attempts: int
+    progress: int
 
     def message(self) -> BaleMessage:
         data = json.loads(self.payload or "{}")
@@ -146,7 +157,9 @@ class Queued:
             self.sender_id,
             self.date,
             _content(data["content"]),
-            Quote(quote["message_id"], quote["sender_id"], _content(quote["content"]))
+            Quote(
+                quote["message_id"], quote["sender_id"], quote["date"], _content(quote["content"])
+            )
             if quote
             else None,
         )
@@ -160,6 +173,7 @@ class Outgoing:
     telegram_id: int
     topic_id: int | None
     conversation_id: int | None
+    epoch: int | None
     peer_type: int | None
     peer_id: int | None
     bale_id: int | None
@@ -169,7 +183,9 @@ class Outgoing:
     uploaded: str | None
     reply_to: int | None
     first_attempt: int | None
+    last_attempt: int | None
     attempts: int
+    checks: int
     not_before: float
     error: str
     note_id: int | None
@@ -302,9 +318,10 @@ class Store:
         """Record a chat the bridge has not offered yet. Ids and dates only, no content."""
         with self.transaction():
             self._run(
-                "INSERT OR IGNORE INTO conversations (peer_type, peer_id, state, since, nonce)"
-                " VALUES (?, ?, 'quiet', ?, ?)",
+                "INSERT OR IGNORE INTO conversations"
+                " (peer_type, peer_id, state, since, floor, nonce) VALUES (?, ?, 'quiet', ?, ?, ?)",
                 *peer,
+                since,
                 since,
                 _nonce(),
             )
@@ -316,8 +333,9 @@ class Store:
                 )
             else:
                 self._run(
-                    "UPDATE conversations SET since = MAX(since, ?)"
+                    "UPDATE conversations SET since = MAX(since, ?), floor = MAX(floor, ?)"
                     " WHERE peer_type = ? AND peer_id = ? AND state = 'quiet'",
+                    since,
                     since,
                     *peer,
                 )
@@ -340,12 +358,18 @@ class Store:
 
     def forget_topic(self, conversation_id: int, topic_id: int) -> None:
         """The topic was deleted in Telegram. Its id is dropped and never maps again."""
-        self._run(
-            "UPDATE conversations SET topic_id = NULL, panel_id = NULL, panel_shown = 0"
-            " WHERE id = ? AND topic_id = ?",
-            conversation_id,
-            topic_id,
-        )
+        with self.transaction():
+            forgotten = self._run(
+                "UPDATE conversations SET topic_id = NULL, panel_id = NULL, panel_shown = 0"
+                " WHERE id = ? AND topic_id = ?",
+                conversation_id,
+                topic_id,
+            )
+            if forgotten:  # a message shown in part starts again in the new topic
+                self._run(
+                    "UPDATE messages SET progress = 0 WHERE conversation_id = ? AND state = 'queued'",
+                    conversation_id,
+                )
 
     def set_panel(self, conversation_id: int, topic_id: int, panel_id: int, shown: int) -> None:
         self._run(
@@ -375,13 +399,16 @@ class Store:
                 # was announced while the chat was ignored.
                 start = max(now_ms(), conversation.heard + 1)
                 self._run(
-                    "UPDATE conversations SET since = ?, trim_own = 0 WHERE id = ?",
+                    "UPDATE conversations SET since = ?, floor = ?, hidden_before = ?, trim_own = 0"
+                    " WHERE id = ?",
+                    start,
+                    start,
                     start,
                     conversation_id,
                 )
             self._run(
-                "UPDATE conversations SET state = 'enabled', nonce = ?, dirty = dirty + 1,"
-                " panel_rev = panel_rev + 1 WHERE id = ?",
+                "UPDATE conversations SET state = 'enabled', epoch = epoch + 1, nonce = ?,"
+                " dirty = dirty + 1, panel_rev = panel_rev + 1 WHERE id = ?",
                 _nonce(),
                 conversation_id,
             )
@@ -389,27 +416,43 @@ class Store:
 
     def ignore(self, conversation_id: int) -> bool:
         """Opt out. Anything not delivered yet, in either direction, is dropped."""
+        return self._close(conversation_id, "ignored", "pending", "enabled")
+
+    def exclude(self, conversation_id: int) -> bool:
+        """The owner excluded this chat in the settings after it was already known."""
+        return self._close(
+            conversation_id, "excluded", "quiet", "new", "pending", "enabled", "ignored"
+        )
+
+    def _close(self, conversation_id: int, state: str, *open_states: str) -> bool:
         self._cleared = True
         with self.transaction():
-            changed = self._run(
-                "UPDATE conversations SET state = 'ignored', nonce = ?, dirty = 0,"
-                " read_wanted = 0, panel_rev = panel_rev + 1"
-                " WHERE id = ? AND state IN ('pending', 'enabled')",
+            conversation = self.conversation(conversation_id)
+            if not conversation or conversation.state not in open_states:
+                return False
+            self._run(
+                "UPDATE conversations SET state = ?, epoch = epoch + 1, nonce = ?, dirty = 0,"
+                " read_wanted = 0, panel_rev = panel_rev + 1 WHERE id = ?",
+                state,
                 _nonce(),
                 conversation_id,
             )
-            if not changed:
-                return False
             self._run(
                 "UPDATE messages SET state = 'skipped', payload = NULL"
                 " WHERE conversation_id = ? AND state = 'queued'",
                 conversation_id,
             )
             for row in self._all(
-                "SELECT id FROM outbox WHERE conversation_id = ? AND state = 'queued'",
+                "SELECT id FROM outbox WHERE conversation_id = ? AND state IN ('queued', 'failed')",
                 conversation_id,
             ):
-                self.cancel(row["id"], "Syncing was turned off for this chat.")
+                self.drop(row["id"], "Syncing was turned off for this chat.")
+            # A send in doubt keeps its id, to find out whether it arrived. It is never repeated.
+            self._run(
+                "UPDATE outbox SET text = '', file = NULL, uploaded = NULL"
+                " WHERE conversation_id = ? AND state = 'uncertain'",
+                conversation_id,
+            )
             return True
 
     def hear(self, conversation_id: int, date: int) -> None:
@@ -428,9 +471,16 @@ class Store:
         )
 
     def want_read(self, conversation_id: int) -> bool:
-        """Ask to mark the chat read, up to the newest message the owner can see here."""
+        """Ask to mark the chat read, up to the newest message the owner can see here.
+
+        Never past a message that is not shown yet. `since` is as far as history was read, so
+        an own message sent after that point proves nothing about what came before it.
+        """
         row = self._one(
-            "SELECT MAX(date) AS date FROM messages WHERE conversation_id = ? AND state = 'delivered'",
+            "SELECT MAX(m.date) AS date FROM messages m JOIN conversations c"
+            " ON c.id = m.conversation_id WHERE c.id = ? AND m.state = 'delivered'"
+            " AND m.date <= c.since AND m.date < COALESCE((SELECT MIN(date) FROM messages"
+            " WHERE conversation_id = c.id AND state = 'queued'), m.date + 1)",
             conversation_id,
         )
         if not row or not row["date"]:
@@ -465,17 +515,19 @@ class Store:
             )
         )
 
-    def ingest(self, seen: Conversation, messages: Iterable[BaleMessage], me: int) -> int:
+    def ingest(
+        self, seen: Conversation, messages: list[BaleMessage], me: int, *, truncated: bool = False
+    ) -> int | None:
         """Queue unseen messages and move the read position. Returns how many were queued.
 
         `seen` is the row the history request was based on. If the owner changed the
-        decision while history was loading, nothing is stored.
+        decision while history was loading, nothing is stored and the result is None.
         """
         queued = 0
         with self.transaction():
             current = self.conversation(seen.id)
-            if not current or current.state != "enabled" or current.nonce != seen.nonce:
-                return 0
+            if not current or current.state != "enabled" or current.epoch != seen.epoch:
+                return None
             trim = bool(current.trim_own)
             newest = current.since
             for message in messages:
@@ -510,9 +562,11 @@ class Store:
                 )
                 queued += not skip
             self._run(
-                "UPDATE conversations SET since = ?, trim_own = 0,"
+                "UPDATE conversations SET since = ?, floor = ?, trim_own = 0,"
                 " dirty = CASE WHEN dirty = ? THEN 0 ELSE dirty END WHERE id = ?",
                 newest,
+                # What the limit cut off must not come in later through the overlap.
+                messages[0].date if truncated and messages else current.floor,
                 seen.dirty,
                 seen.id,
             )
@@ -546,26 +600,44 @@ class Store:
         )
         return item.attempts + 1
 
-    def mark_delivered(self, item: Queued, topic_id: int, telegram_ids: list[int]) -> None:
+    def drop_media(self, item: Queued, text: str) -> None:
+        """The media cannot be copied. From now on the message is this text."""
+        data = json.loads(item.payload or "{}")
+        forwarded = data["content"]["kind"] == "empty" and data["quote"]
+        (data["quote"] if forwarded else data)["content"] = asdict(Content("text", text))
+        self._run(
+            "UPDATE messages SET payload = ? WHERE conversation_id = ? AND bale_id = ?",
+            json.dumps(data, ensure_ascii=False),
+            item.conversation_id,
+            item.bale_id,
+        )
+
+    def mark_shown(
+        self, item: Queued, topic_id: int, telegram_id: int, progress: int, *, last: bool
+    ) -> None:
+        """Telegram has one more part of a message, so it is never sent again."""
         self._cleared = True
         with self.transaction():
             self._run(
-                "UPDATE messages SET state = 'delivered', payload = NULL"
-                " WHERE conversation_id = ? AND bale_id = ?",
+                "UPDATE messages SET progress = ?, state = CASE WHEN ? THEN 'delivered' ELSE state"
+                " END, payload = CASE WHEN ? THEN NULL ELSE payload END"
+                " WHERE conversation_id = ? AND bale_id = ? AND state = 'queued'",
+                progress,
+                last,
+                last,
                 item.conversation_id,
                 item.bale_id,
             )
-            self._link(item.conversation_id, item.bale_id, topic_id, telegram_ids)
+            self._link(item.conversation_id, item.bale_id, topic_id, telegram_id)
 
-    def _link(self, conversation_id: int, bale_id: int, topic_id: int, ids: list[int]) -> None:
-        for telegram_id in ids:
-            self._run(
-                "INSERT OR REPLACE INTO links VALUES (?, ?, ?, ?)",
-                telegram_id,
-                conversation_id,
-                bale_id,
-                topic_id,
-            )
+    def _link(self, conversation_id: int, bale_id: int, topic_id: int, telegram_id: int) -> None:
+        self._run(
+            "INSERT OR REPLACE INTO links VALUES (?, ?, ?, ?)",
+            telegram_id,
+            conversation_id,
+            bale_id,
+            topic_id,
+        )
 
     def telegram_id(self, conversation_id: int, bale_id: int, topic_id: int) -> int | None:
         """The Telegram copy of a Bale message, if it is in the chat's current topic."""
@@ -602,12 +674,13 @@ class Store:
         show: str,
     ) -> int:
         self._run(
-            "INSERT OR IGNORE INTO outbox (telegram_id, topic_id, conversation_id, peer_type,"
-            " peer_id, bale_id, state, text, file, reply_to, show)"
-            " VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO outbox (telegram_id, topic_id, conversation_id, epoch,"
+            " peer_type, peer_id, bale_id, state, text, file, reply_to, show)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
             telegram_id,
             conversation.topic_id,
             conversation.id,
+            conversation.epoch,
             *conversation.peer,
             bale_id,
             text,
@@ -648,24 +721,31 @@ class Store:
         )
         return Outgoing(**row) if row else None
 
+    def wanted(self, item: Outgoing) -> bool:
+        """The chat is synced, is still this one, and no decision came after the message."""
+        conversation = self.conversation(item.conversation_id or 0)
+        return (
+            conversation is not None
+            and conversation.state == "enabled"
+            and conversation.peer == (item.peer_type, item.peer_id)
+            and conversation.epoch == item.epoch
+        )
+
     def begin_send(self, item: Outgoing) -> str:
-        """Commit to one attempt: "go", "off" (chat no longer valid) or "changed" (look again).
+        """Commit to one attempt: "go", "off" (no longer wanted) or "changed" (look again).
 
         This is the last check before a message leaves, so it reads the chat again. It also
         makes sure `item` is what the owner wants now, since a waiting message can be edited.
         """
         with self.transaction():
-            conversation = self.conversation(item.conversation_id or 0)
-            if (
-                not conversation
-                or conversation.state != "enabled"
-                or conversation.peer != (item.peer_type, item.peer_id)
-            ):
+            if not self.wanted(item):
                 return "off"
+            now = now_ms()
             started = self._run(
-                "UPDATE outbox SET state = 'sending', first_attempt = COALESCE(first_attempt, ?)"
-                " WHERE id = ? AND state = ? AND text = ? AND file IS ?",
-                now_ms(),
+                "UPDATE outbox SET state = 'sending', first_attempt = COALESCE(first_attempt, ?),"
+                " last_attempt = ?, checks = 0 WHERE id = ? AND state = ? AND text = ? AND file IS ?",
+                now,
+                now,
                 item.id,
                 item.state,
                 item.text,
@@ -673,9 +753,13 @@ class Store:
             )
             return "go" if started else "changed"
 
-    def save_upload(self, outbox_id: int, media: Media) -> None:
+    def save_upload(self, item: Outgoing, media: Media) -> None:
+        """Remember an upload, unless the owner replaced the file while it was running."""
         self._run(
-            "UPDATE outbox SET uploaded = ? WHERE id = ?", json.dumps(asdict(media)), outbox_id
+            "UPDATE outbox SET uploaded = ? WHERE id = ? AND file IS ?",
+            json.dumps(asdict(media)),
+            item.id,
+            item.file,
         )
 
     def mark_sent(self, outbox_id: int, date: int, me: int) -> None:
@@ -698,16 +782,18 @@ class Store:
                 me,
             )
             if item.bale_id is not None and item.topic_id is not None:
-                self._link(item.conversation_id, item.bale_id, item.topic_id, [item.telegram_id])
+                self._link(item.conversation_id, item.bale_id, item.topic_id, item.telegram_id)
 
-    def postpone(self, outbox_id: int, state: str, delay: float, show: str) -> None:
-        """Count a try that did not work out and wait before the next one."""
+    def postpone(self, outbox_id: int, state: str, delay: float, show: str, *, check: bool) -> None:
+        """Wait before the next step. Counts a lookup if `check`, otherwise a failed attempt."""
         self._run(
-            "UPDATE outbox SET state = ?, not_before = ?, show = ?, attempts = attempts + 1"
-            " WHERE id = ? AND state IN ('queued', 'sending', 'uncertain')",
+            "UPDATE outbox SET state = ?, not_before = ?, show = ?, attempts = attempts + ?,"
+            " checks = checks + ? WHERE id = ? AND state IN ('queued', 'sending', 'uncertain')",
             state,
             time.time() + delay,
             show,
+            not check,
+            check,
             outbox_id,
         )
 
@@ -725,10 +811,29 @@ class Store:
 
     def fail(self, outbox_id: int, error: str) -> None:
         """Stop trying. The text stays so that the owner can press Try again."""
+        with self.transaction():
+            item = self.outgoing(outbox_id)
+            if item and not self.wanted(item):
+                self.drop(outbox_id, error)
+                return
+            self._run(
+                "UPDATE outbox SET state = 'failed', error = ?, show = 'failed:' || attempts"
+                " WHERE id = ? AND state IN ('queued', 'sending', 'uncertain')",
+                error,
+                outbox_id,
+            )
+
+    def drop(self, outbox_id: int, reason: str, *, unsure: bool = False) -> None:
+        """Give up on a message for good and forget its content.
+
+        `unsure` means Bale may have it after all, and the owner is told so.
+        """
+        self._cleared = True
         self._run(
-            "UPDATE outbox SET state = 'failed', error = ?, show = 'failed:' || attempts"
-            " WHERE id = ? AND state IN ('queued', 'sending', 'uncertain')",
-            error,
+            "UPDATE outbox SET state = 'cancelled', show = ?, error = ?, text = '', file = NULL,"
+            " uploaded = NULL WHERE id = ? AND state != 'sent'",
+            "unsure" if unsure else "cancelled",
+            reason,
             outbox_id,
         )
 
@@ -737,10 +842,13 @@ class Store:
 
         It goes back as uncertain if it was ever attempted, so history is checked first.
         """
+        item = self.outgoing(outbox_id)
+        if not item or not self.wanted(item):
+            return False
         return bool(
             self._run(
                 "UPDATE outbox SET state = CASE WHEN first_attempt IS NULL THEN 'queued'"
-                " ELSE 'uncertain' END, not_before = 0, attempts = 0, show = 'waiting'"
+                " ELSE 'uncertain' END, not_before = 0, attempts = 0, checks = 0, show = 'waiting'"
                 " WHERE id = ? AND state = 'failed'",
                 outbox_id,
             )
@@ -748,16 +856,13 @@ class Store:
 
     def cancel(self, outbox_id: int, reason: str) -> bool:
         """Drop a message that was never attempted, or give up on a failed one."""
-        self._cleared = True
-        return bool(
-            self._run(
-                "UPDATE outbox SET state = 'cancelled', show = 'cancelled', error = ?, text = '',"
-                " file = NULL, uploaded = NULL WHERE id = ?"
-                " AND (state = 'failed' OR (state = 'queued' AND first_attempt IS NULL))",
-                reason,
-                outbox_id,
-            )
-        )
+        item = self.outgoing(outbox_id)
+        if not item or not (
+            item.state == "failed" or (item.state == "queued" and item.first_attempt is None)
+        ):
+            return False
+        self.drop(outbox_id, reason)
+        return True
 
     def edit_queued(self, outbox_id: int, text: str, file: dict[str, Any] | None) -> bool:
         """Replace a message that has not been attempted yet."""
@@ -774,6 +879,10 @@ class Store:
 
     def note(self, outbox_id: int, note_id: int | None) -> None:
         self._run("UPDATE outbox SET note_id = ? WHERE id = ?", note_id, outbox_id)
+
+    def renew_note(self, outbox_id: int) -> None:
+        """Replace a status note with a new message, because its buttons expired."""
+        self._run("UPDATE outbox SET note_id = NULL, shown = '' WHERE id = ?", outbox_id)
 
     def set_shown(self, outbox_id: int, shown: str) -> None:
         self._run("UPDATE outbox SET shown = ? WHERE id = ?", shown, outbox_id)

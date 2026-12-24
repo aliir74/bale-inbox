@@ -28,6 +28,8 @@ HELP = (
     "/read marks the chat read on Bale"
 )
 STALE = "This button is out of date."
+EXPIRED = "This button expired. Use the new one."
+COMMAND = "Messages that start with / are commands and stay here."
 
 # Telegram's own notices. They are not something the owner tried to send.
 _SERVICE = frozenset(
@@ -63,12 +65,14 @@ class Intake:
         except Exception as error:
             # One bad update must neither block the queue nor vanish without a word.
             log.error("Could not process a Telegram update: %s", describe(error))
-        with self._store.transaction():
-            self._store.set("offset", offset)
+        self._store.set("offset", offset)
+        try:
             message = update.get("message")
-            if not isinstance(message, dict) or not self._from_owner(message):
-                return []
-            return self._reject(message, "The bridge could not read this message.")
+            if isinstance(message, dict) and self._from_owner(message):
+                return self._reject(message, "The bridge could not read this message.")
+        except Exception as error:
+            log.error("Could not answer a broken Telegram update: %s", describe(error))
+        return []
 
     def _route(self, update: dict[str, Any], online: bool) -> list[Action]:
         if message := update.get("message"):
@@ -183,7 +187,7 @@ class Intake:
                 return [Action("say", ("Use this command in a chat's topic.", topic, message_id))]
             answer, actions = self._decide(conversation.id, name)
             return [*actions, Action("say", (answer, topic, message_id))]
-        return self._reject(message, "Messages that start with / are commands and stay here.")
+        return self._reject(message, COMMAND)
 
     def _decide(self, conversation_id: int, verb: str) -> tuple[str, list[Action]]:
         key = (conversation_id,)
@@ -193,7 +197,8 @@ class Intake:
             return "This chat is already synced.", []
         if verb == "ignore":
             if self._store.ignore(conversation_id):
-                return "This chat stays on Bale.", [Action("panel", key), Action("statuses")]
+                actions = [Action("panel", key), Action("statuses"), Action("send", key)]
+                return "This chat stays on Bale.", actions
             return "This chat is already ignored.", []
         if self._store.want_read(conversation_id):
             return "Marking this chat read on Bale.", [Action("read", key)]
@@ -236,7 +241,7 @@ class Intake:
         if not message.get("date"):  # Telegram can no longer show us this message
             if on_panel:
                 self._store.renew_panel(conversation_id)
-            return "This button expired. Use the new one.", refresh
+            return EXPIRED, refresh
         answer, actions = self._decide(conversation_id, verb)
         return answer, actions + (refresh if on_list else [])
 
@@ -244,9 +249,16 @@ class Intake:
         self, message: dict[str, Any], outbox_id: int, verb: str
     ) -> tuple[str, list[Action]]:
         item = self._store.outgoing(outbox_id)
-        if not item or item.note_id != message["message_id"]:
+        if (
+            not item
+            or item.note_id != message["message_id"]
+            or message.get("message_thread_id", item.topic_id) != item.topic_id
+        ):
             return STALE, []
         status = Action("status", (outbox_id, False))
+        if not message.get("date"):
+            self._store.renew_note(outbox_id)
+            return EXPIRED, [status]
         if verb == "retry" and self._store.retry(outbox_id):
             return "Trying again.", [status, Action("send", (item.conversation_id,))]
         if verb == "cancel" and self._store.cancel(outbox_id, "You cancelled it."):
@@ -275,6 +287,8 @@ def _draft(message: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     if any(e.get("type") == "text_link" for e in entities):
         raise _Rejected("It has a link hidden behind text. Paste the address itself.")
     if "text" in message:
+        if message["text"].startswith("/"):  # an edit can turn a message into a command
+            raise _Rejected(COMMAND)
         return message["text"], None
     caption = message.get("caption") or ""
     found = next((entry for entry in _FILES if message.get(entry[0])), None)

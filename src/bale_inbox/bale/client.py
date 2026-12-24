@@ -71,6 +71,13 @@ _SEND_TYPES = {
 }
 
 
+# What aiobale's file transfers can raise when the network or the server lets them down.
+_TRANSFER_ERRORS = (
+    AiobaleError, aiohttp.ClientError, OSError, TimeoutError,
+    AttributeError, RuntimeError, ValueError,
+)  # fmt: skip
+
+
 class TooLong(NoAnswer):
     """History is too long to prove that a message is missing."""
 
@@ -194,10 +201,11 @@ class BaleUser:
                 complete = True
                 break
             found.update((m.id, m) for m in fresh)
-            before = min(m.date for m in page)
-            if before < since:
+            oldest = min(m.date for m in page)
+            if oldest < since:
                 complete = True
                 break
+            before = oldest + 1  # several messages can share a date across a page border
             limit = PAGE
         wanted = sorted((m for m in found.values() if m.date >= since), key=lambda m: m.date)
         truncated = not complete or len(wanted) > cap
@@ -249,7 +257,7 @@ class BaleUser:
                 await self._client.download_file(media.file_id, media.access_hash, destination=path)
         except BaleError:
             raise
-        except (AiobaleError, OSError, TimeoutError, AttributeError, ValueError) as error:
+        except _TRANSFER_ERRORS as error:
             raise NoAnswer(type(error).__name__) from None
 
     async def _read(self, call):
@@ -285,7 +293,10 @@ class BaleUser:
             reply_to=quoted,
             chat=Chat(id=peer.id, type=ChatType(chat_type)),
         )
-        return (await self._read(call)).int(2)
+        date = (await self._read(call)).int(2)
+        if not date:
+            raise NoAnswer("Bale answered without a confirmation")
+        return date
 
     async def upload(
         self, path: Path, name: str, mime: str, peer: Peer, chat_type: int, kind: str
@@ -299,7 +310,7 @@ class BaleUser:
                 )
         except BaleError:
             raise
-        except (AiobaleError, OSError, TimeoutError, ValueError) as error:
+        except _TRANSFER_ERRORS as error:
             raise NoAnswer(type(error).__name__) from None
         return Media(kind, details.file_id, details.access_hash, details.size, name, mime)
 

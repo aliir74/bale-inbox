@@ -7,9 +7,11 @@ import asyncio
 import pytest
 from conftest import eventually
 from fake_bale import FAMILY, OMID, SARA, document
+from pb import pb
 
 from bale_inbox import bridge
 from bale_inbox.bale.models import Content, parse_content
+from bale_inbox.bale.session import NotConnected
 from bale_inbox.bale.wire import Message
 from bale_inbox.telegram import DOWNLOAD_LIMIT, UPLOAD_LIMIT
 
@@ -109,6 +111,30 @@ async def test_media_that_cannot_be_copied_leaves_a_visible_line(world):
     big, lost = world.telegram.chat("Sara")[1:3]
     assert "Too large for Telegram" in big and big.endswith("\nbig one")
     assert "did not deliver" in lost and lost.endswith("\nlost one")
+
+
+async def test_a_wrong_size_does_not_block_the_chat(world, monkeypatch):
+    monkeypatch.setattr(bridge, "UPLOAD_LIMIT", 100)
+    await world.start()
+    await world.sync(SARA, "Sara")
+    world.bale.files[7] = b"x" * 200
+    await world.bale.write(SARA, SARA.id, document(7, "a.pdf", "application/pdf", 0, None, "big"))
+    await world.bale.write(SARA, SARA.id, "after")
+    await eventually(lambda: "after" in world.telegram.chat("Sara"))
+    assert "Too large for Telegram" in world.telegram.chat("Sara")[1]
+
+
+async def test_media_waits_while_bale_is_away(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await world.bale.go_down()
+    await eventually(lambda: not world.user.online)
+    media = parse_content(Message(pb(document(7, "a.jpg", "image/jpeg", 9, {1: SIZE})))).media
+    with pytest.raises(NotConnected):
+        await world.user.download(media, world.dir / "x")
+    (world.dir / "y").write_bytes(b"y")
+    with pytest.raises(NotConnected):
+        await world.user.upload(world.dir / "y", "y", "text/plain", SARA, 1, "file")
 
 
 async def test_opting_out_during_a_download_shows_nothing(world):
@@ -213,12 +239,14 @@ async def test_owner_media_waits_for_bale(world):
     file = {"file_id": "f1", "file_size": 9, "file_name": "cv.pdf"}
     message = world.telegram.message(topic, document=file)
     world.telegram.feed(message=message)
-    await eventually(world.telegram.notes)
+    sent = message["message_id"]
+    await eventually(lambda: world.store.outgoing_by_telegram(sent).note_id)
     await world.stop()
     world.bale.down = False
     await world.start()
     await eventually(lambda: world.telegram.reactions.get(message["message_id"]) == "👍")
-    assert len(world.bale.sends) == 1 and world.telegram.notes() == []
+    await eventually(lambda: not world.telegram.notes())
+    assert len(world.bale.sends) == 1
 
 
 async def test_start_removes_only_its_own_leftovers(world):

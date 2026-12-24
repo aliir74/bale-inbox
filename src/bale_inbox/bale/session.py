@@ -142,6 +142,10 @@ class BaleSession(AiohttpSession):
             raise Refused(error.int(1), error.text(2))
         return self.decode_result(self.decoder(response.bytes(2)), method)
 
+    async def post(self, *args: Any, **kwargs: Any) -> Any:
+        """aiobale falls back to HTTP without a connection. The bridge waits instead."""
+        raise NotConnected
+
     async def ping(self, timeout: float) -> None:
         self._ping_number += 1
         request = Request(ping=IntValue(value=self._ping_number))

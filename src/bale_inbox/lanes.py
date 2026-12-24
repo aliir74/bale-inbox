@@ -17,6 +17,11 @@ log = logging.getLogger(__name__)
 Work = Callable[[int], Awaitable[float | None]]
 
 
+def backoff(failures: int, limit: float) -> float:
+    """2, 4, 8 seconds and so on, up to `limit`."""
+    return min(2.0 ** min(failures, 30), limit)
+
+
 class Lanes:
     """`work(key)` does all it can now. It may return seconds to wait before another try."""
 
@@ -47,6 +52,10 @@ class Lanes:
             timer.cancel()
         self._running[key] = asyncio.create_task(self._run(key), name=f"{self._name}-{key}")
 
+    def waiting(self, key: int) -> bool:
+        """A later run is planned already."""
+        return key in self._timers
+
     def _fire(self, key: int) -> None:
         self._timers.pop(key, None)
         self.kick(key)
@@ -62,7 +71,7 @@ class Lanes:
                     self._failures.pop(key, None)
                 except Exception as error:
                     failures = self._failures[key] = self._failures.get(key, 0) + 1
-                    delay = min(2.0**failures, self._max_backoff)
+                    delay = backoff(failures, self._max_backoff)
                     log.error("%s failed: %s", self._name, describe(error))
                     if key in self._again:
                         delay = min(delay, 1.0)

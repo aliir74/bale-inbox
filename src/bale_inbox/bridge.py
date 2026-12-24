@@ -14,28 +14,32 @@ import re
 import time
 from collections.abc import Coroutine
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from . import render
 from .bale.client import BaleUser, TooLong, media_content, text_content
 from .bale.models import GROUP, USER, Dialog, Hint, Media, Peer, PeerInfo
 from .bale.session import NoAnswer, NotConnected, Refused
 from .intake import Action, Intake
-from .lanes import Lanes
+from .lanes import Lanes, backoff
 from .log import describe
 from .store import Conversation, Outgoing, Queued, Store, now_ms
 from .telegram import (
     PHOTO_LIMIT,
     UPLOAD_LIMIT,
+    Allowed,
     Telegram,
     TelegramError,
     TelegramUnavailable,
     TopicGone,
+    Withdrawn,
 )
 
 log = logging.getLogger(__name__)
 
 MAX_TRIES = 8
+OVERLAP = 2 * 60_000  # read this far back again, for messages that history shows late
+SETTLE = 30.0  # seconds before "not in history" proves that a message did not arrive
 PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
 CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
 
@@ -48,7 +52,7 @@ class _Later(Exception):
 
 
 def _backoff(tries: int) -> float:
-    return min(2.0 ** (tries + 1), 300.0)
+    return backoff(tries + 1, 300.0)
 
 
 class Bridge:
@@ -82,7 +86,12 @@ class Bridge:
             self.panels, self.syncs, self.deliveries, self.sends,
             self.reads, self.statuses, self.sweeps,
         )  # fmt: skip
-        self._expected: dict[int, dict[int, int]] = {}  # announced ids not yet in history
+        # Announced messages that history did not show yet: {chat: {id: (date, tries)}}
+        self._expected: dict[int, dict[int, tuple[int, int]]] = {}
+        # Everything the owner did in Telegram so far was read. Until then nothing is sent or
+        # delivered, because the next update could be an Ignore or a Cancel.
+        self._current = False
+        self._check_now = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
         self._told_rejected = False
 
@@ -94,10 +103,12 @@ class Bridge:
         self.store.recover()
         self.store.tidy()
         self.store.baseline()
+        for conversation in self.store.conversations("new", "pending", "enabled", "ignored"):
+            if conversation.peer_type == USER and conversation.peer_id in self._excluded_users:
+                self.store.exclude(conversation.id)
         self.bale.on_hint = self._hint
-        self.bale.on_online = self._resume
+        self.bale.on_online = self._online
         self.bale.on_rejected = self._rejected
-        self._resume()
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self.bale.run())
@@ -109,12 +120,18 @@ class Bridge:
             for task in self._tasks:
                 task.cancel()
 
+    def _online(self) -> None:
+        """Bale is back. First read what the owner did in Telegram meanwhile, then resume."""
+        self._told_rejected = False
+        self._current = False
+        self._check_now.set()
+        self.sweeps.kick(0)
+
     def _resume(self) -> None:
-        """Start every lane that has work, at launch and after each reconnect."""
-        if self.bale.online:
-            self._told_rejected = False
-            self.sweeps.kick(0)
-        for conversation in self.store.conversations("new", "pending", "enabled", "ignored"):
+        """Start every lane that has work."""
+        for conversation in self.store.conversations(
+            "new", "pending", "enabled", "ignored", "excluded"
+        ):
             if conversation.state == "new" or conversation.panel_shown != conversation.panel_rev:
                 self.panels.kick(conversation.id)
             if conversation.dirty:
@@ -155,22 +172,43 @@ class Bridge:
     async def _poll(self) -> None:
         failures = 0
         while True:
-            offset = self.store.get("offset")
             try:
-                updates = await self.telegram.updates(
-                    int(offset) if offset else None, self._poll_wait
-                )
+                updates = await self._updates()
                 failures = 0
             except TelegramError as error:
                 if error.code in (401, 404):
                     raise  # a wrong token never starts working
+                self._current = False
                 failures += 1
                 log.warning("Telegram polling failed (%d)", error.code)
-                await asyncio.sleep(min(2.0**failures, 60))
+                await asyncio.sleep(backoff(failures, 60))
+                continue
+            if updates is None:
                 continue
             for update in updates:
                 for action in self.intake.handle(update, self.bale.online):
                     self._act(action)
+            if not updates and not self._current and not self._check_now.is_set():
+                self._current = True
+                self._resume()
+
+    async def _updates(self) -> list[dict[str, Any]] | None:
+        """Wait for updates. None if Bale came back meanwhile and the wait has to start over."""
+        self._check_now.clear()
+        offset = self.store.get("offset")
+        request = asyncio.create_task(
+            self.telegram.updates(
+                int(offset) if offset else None, self._poll_wait if self._current else 0
+            )
+        )
+        interrupt = asyncio.create_task(self._check_now.wait())
+        try:
+            await asyncio.wait({request, interrupt}, return_when=asyncio.FIRST_COMPLETED)
+            return await request if request.done() else None
+        finally:
+            for task in (request, interrupt):
+                task.cancel()
+            await asyncio.gather(request, interrupt, return_exceptions=True)
 
     def _act(self, action: Action) -> None:
         kind, args = action
@@ -239,7 +277,8 @@ class Bridge:
     async def _refresh_chats(self) -> None:
         if list_id := self.store.get("list_id"):
             text, buttons = self._chats()
-            await self.telegram.edit_text(int(list_id), text, buttons=buttons)
+            if not await self.telegram.edit_text(int(list_id), text, buttons=buttons):
+                await self._send_chats(None)
 
     # ---- finding chats and messages ----
 
@@ -254,16 +293,23 @@ class Bridge:
                 # Start from the baseline, not from this message: a chat with no record yet
                 # may have earlier unseen messages from an outage.
                 found = self.store.discover(hint.peer, baseline + 1, incoming=True)
+                self.store.hear(found.id, hint.date)
                 self.panels.kick(found.id)
             return
         self.store.hear(conversation.id, hint.date)
         if conversation.state == "new":
             self.panels.kick(conversation.id)
         elif conversation.state == "enabled":
-            if not self.store.knows(conversation.id, hint.message_id):
-                self._expected.setdefault(conversation.id, {}).setdefault(hint.message_id, 0)
-                self.store.mark_dirty(conversation.id)
-                self.syncs.kick(conversation.id)
+            self._look_for(conversation, hint.message_id, hint.date)
+
+    def _look_for(self, conversation: Conversation, message_id: int, date: int) -> None:
+        """Bale says that an enabled chat has this message. Read it, unless it is known."""
+        if self.store.knows(conversation.id, message_id):
+            return
+        expected = self._expected.setdefault(conversation.id, {})
+        expected.setdefault(message_id, (date or conversation.since, 0))
+        self.store.mark_dirty(conversation.id)
+        self.syncs.kick(conversation.id)
 
     async def _sweep_timer(self) -> None:
         while True:
@@ -277,7 +323,7 @@ class Bridge:
             return None
         baseline = self.store.baseline()
         through = max(int(self.store.get("swept") or 0), baseline)
-        newest, before, seen = through, -1, set()
+        newest, before, seen, failed = through, -1, set(), False
         try:
             for _page in range(20):
                 page = await self.bale.dialogs(before)
@@ -287,14 +333,21 @@ class Bridge:
                 for dialog in fresh:
                     seen.add(dialog.peer)
                     newest = max(newest, dialog.date)
-                    await self._consider(dialog, baseline)
+                    try:
+                        await self._consider(dialog, baseline)
+                    except Refused as error:  # one closed chat must not hide the others
+                        failed |= not error.final
+                    except NoAnswer:
+                        failed = True
                 # Pinned chats come first whatever their date, so look at the last one only.
                 if fresh[-1].sort_date <= through:
                     break
-                before = fresh[-1].sort_date
+                before = fresh[-1].sort_date + 1  # chats can share a date across a page border
         except NotConnected:
             return None
         except (NoAnswer, Refused):
+            failed = True
+        if failed:
             return 30
         self.store.set("swept", newest)
         return None
@@ -307,9 +360,11 @@ class Bridge:
         if conversation:
             self.store.hear(conversation.id, dialog.date)
         if conversation and conversation.state == "enabled":
-            if dialog.date >= conversation.since and not self.store.knows(
-                conversation.id, dialog.message_id
-            ):
+            if dialog.date >= conversation.floor:
+                self._look_for(conversation, dialog.message_id, dialog.date)
+            if dialog.date > conversation.since:
+                # The newest message can be a known one that the bridge sent itself. It says
+                # nothing about what came in before it.
                 self.store.mark_dirty(conversation.id)
                 self.syncs.kick(conversation.id)
             return
@@ -328,6 +383,7 @@ class Bridge:
                 m.sender_id != self.bale.me and m.content.kind != "service" for m in messages
             )
         found = self.store.discover(peer, start if incoming else dialog.date, incoming=incoming)
+        self.store.hear(found.id, dialog.date)
         if incoming:
             self.panels.kick(found.id)
 
@@ -339,16 +395,18 @@ class Bridge:
             return None
         if not conversation.dirty or not self.bale.online:
             return None
+        announced = [date for date, _ in self._expected.get(conversation_id, {}).values()]
+        start = max(conversation.floor, min([conversation.since, *announced]) - OVERLAP)
         try:
             messages, truncated = await self.bale.messages_since(
-                conversation.peer, conversation.since, self._catch_up
+                conversation.peer, start, self._catch_up
             )
         except NotConnected:
             return None
         except NoAnswer:
             return PAUSE
-        self.store.ingest(conversation, messages, self.bale.me)
-        if truncated and conversation.topic_id:
+        stored = self.store.ingest(conversation, messages, self.bale.me, truncated=truncated)
+        if truncated and stored and conversation.topic_id:
             text = f"Only the newest {self._catch_up} messages are copied. Older ones stay on Bale."
             self._spawn(self._say(text, conversation.topic_id, None))
         self.deliveries.kick(conversation_id)
@@ -362,23 +420,24 @@ class Bridge:
     def _missing(self, conversation_id: int) -> float | None:
         """Look again if Bale announced a message that its history does not show yet."""
         waiting = {
-            message_id: tries + 1
-            for message_id, tries in self._expected.pop(conversation_id, {}).items()
+            message_id: (date, tries + 1)
+            for message_id, (date, tries) in self._expected.pop(conversation_id, {}).items()
             if tries < 4 and not self.store.knows(conversation_id, message_id)
         }
         if not waiting:
             return None
         self._expected[conversation_id] = waiting
         self.store.mark_dirty(conversation_id)
-        return float(max(waiting.values()))
+        return float(max(tries for _, tries in waiting.values()))
 
     # ---- topics and panels ----
 
     async def _panel(self, conversation_id: int) -> float | None:
         """Give a chat its topic and keep the message with the buttons up to date."""
+        created = None
         while True:
             conversation = self.store.conversation(conversation_id)
-            if not conversation or conversation.state in ("quiet", "excluded"):
+            if not conversation or conversation.state == "quiet":
                 return None
             try:
                 if conversation.state == "new":
@@ -388,13 +447,14 @@ class Bridge:
                         log.info("Skipped a chat: %s", info.excluded)
                     continue
                 if conversation.topic_id is None:
-                    if conversation.state == "ignored":
+                    if conversation.state in ("ignored", "excluded"):
                         return None  # never bring back a topic the owner deleted
-                    topic = await self.telegram.create_topic(render.topic_name(conversation))
-                    self.store.set_topic(conversation_id, topic)
-                    self.deliveries.kick(conversation_id)
+                    created = await self.telegram.create_topic(render.topic_name(conversation))
+                    self.store.set_topic(conversation_id, created)
                     continue
                 if conversation.panel_shown == conversation.panel_rev:
+                    if created:
+                        self.deliveries.kick(conversation_id)
                     return None
                 await self._show_panel(conversation)
             except NotConnected:
@@ -402,6 +462,10 @@ class Bridge:
             except TopicGone:
                 assert conversation.topic_id
                 self.store.forget_topic(conversation_id, conversation.topic_id)
+                if created:
+                    # Do not fill the chat with topics that Telegram does not use.
+                    log.error("Telegram does not keep messages in a new topic")
+                    return 1800
             except TelegramUnavailable:
                 return PAUSE
 
@@ -433,19 +497,22 @@ class Bridge:
     async def _deliver(self, conversation_id: int) -> float | None:
         while True:
             conversation = self.store.conversation(conversation_id)
-            if not conversation or conversation.state != "enabled":
+            if not conversation or conversation.state != "enabled" or not self._current:
                 return None
             item = self.store.next_queued(conversation_id)
             if not item:
                 return None
             if conversation.topic_id is None:
-                self.panels.kick(conversation_id)
+                if not self.panels.waiting(conversation_id):
+                    self.panels.kick(conversation_id)
                 return None
             path = self._media_dir / f"in-{conversation_id}-{item.bale_id}"
             try:
                 await self._deliver_one(conversation, item, path)
             except _Later as later:
                 return later.delay
+            except Withdrawn:
+                continue  # the owner decided otherwise while the message waited its turn
             except TopicGone:
                 self.store.forget_topic(conversation_id, conversation.topic_id)
                 self.panels.kick(conversation_id)
@@ -470,93 +537,127 @@ class Bridge:
         if message.quote:
             quoted = self.store.telegram_id(conversation.id, message.quote.message_id, topic)
         copy = render.bale_message(conversation, message, self.bale.me, name, quoted is not None)
-        if copy.media:
-            await self._fetch(item, copy, path)
-        # The download can take minutes. Do not deliver on a decision that has changed.
-        current = self.store.conversation(conversation.id)
-        if not current or current.nonce != conversation.nonce or current.topic_id != topic:
-            return
+        if copy.media and not item.progress and not await self._fetch(item, copy, path):
+            return  # it is stored as text now, so the next round shows it
+
+        def allowed() -> bool:
+            current = self.store.conversation(conversation.id)
+            return bool(
+                current
+                and current.state == "enabled"
+                and current.epoch == conversation.epoch
+                and current.topic_id == topic
+            )
+
         try:
-            sent = await self._show_copy(copy, path, topic, quoted)
+            await self._show_copy(item, copy, path, topic, quoted, allowed)
         except (TelegramUnavailable, TopicGone):
             raise
         except TelegramError as error:
-            if error.code != 400:
+            if error.code not in (400, 413):
                 raise
             text = "[Telegram could not show this message. Open Bale to see it.]"
-            sent = [await self.telegram.send_text(text, topic)]
-        self.store.mark_delivered(item, topic, sent)
+            shown = await self.telegram.send_text(text, topic, allowed=allowed)
+            self.store.mark_shown(item, topic, shown, item.progress, last=True)
 
-    async def _fetch(self, item: Queued, copy: render.Copy, path: Path) -> None:
-        """Download the media, or replace it with a line that says why it is missing."""
+    async def _fetch(self, item: Queued, copy: render.Copy, path: Path) -> bool:
+        """Download the media. If that is impossible, store a line that says so instead."""
         media = copy.media
         assert media
         label = render.NAMES[media.kind]
-        if media.size > UPLOAD_LIMIT:
-            megabytes = media.size // 1_000_000
-            reason = f"{label}, {megabytes} MB. Too large for Telegram"
-        else:
+        size = media.size
+        reason = f"{label} that Bale did not deliver"
+        if size <= UPLOAD_LIMIT:
             try:
                 await self.bale.download(media, path)
-                if path.stat().st_size:
-                    return
+                size = path.stat().st_size  # Bale's own number can be missing or wrong
+                if 0 < size <= UPLOAD_LIMIT:
+                    return True
                 reason = f"empty {label}"
             except NotConnected:
                 raise _Later from None
             except (NoAnswer, Refused) as error:
-                tries = self.store.count_attempt(item)
-                final = isinstance(error, Refused) and error.final
                 if not self.bale.online:
                     raise _Later from None
+                tries = self.store.count_attempt(item)
+                final = isinstance(error, Refused) and error.final
                 if not final and tries < 5:
                     raise _Later(_backoff(tries)) from None
-                reason = f"{label} that Bale did not deliver"
-        copy.media = None
-        copy.body = f"[{reason[0].upper()}{reason[1:]}. Open Bale to see it.]\n{copy.body}".strip()
+        if size > UPLOAD_LIMIT:
+            reason = f"{label}, {size // 1_000_000} MB. Too large for Telegram"
+        line = f"[{reason[0].upper()}{reason[1:]}. Open Bale to see it.]"
+        self.store.drop_media(item, f"{line}\n{copy.body}".strip())
+        return False
 
     async def _show_copy(
-        self, copy: render.Copy, path: Path, topic: int, quoted: int | None
-    ) -> list[int]:
-        """Send one message, as several if it is too long. Returns the Telegram ids."""
-        sent: list[int] = []
-        parts = render.text_parts(copy.head, copy.body)
-        if media := copy.media:
+        self,
+        item: Queued,
+        copy: render.Copy,
+        path: Path,
+        topic: int,
+        quoted: int | None,
+        allowed: Allowed,
+    ) -> None:
+        """Send one message, as several if it is too long.
+
+        Each part is recorded as soon as Telegram has it, so a failure halfway repeats nothing.
+        `progress` counts the media as 1 and then the characters of the text.
+        """
+        done, media = item.progress, copy.media
+        if media and not done:
             fits = render.caption_fits(copy)
-            caption = parts[0] if fits else render.Rich()
-            kind = media.kind
-            if kind == "photo" and path.stat().st_size > PHOTO_LIMIT:
-                kind = "file"
-            name, mime = _file_name(media), media.mime or "application/octet-stream"
-
-            async def attempt(kind: str) -> int:
-                return await self.telegram.send_media(
-                    kind, path, name, mime, topic,
-                    caption=caption.text, entities=caption.entities,
-                    reply_to=quoted, silent=copy.silent,
-                )  # fmt: skip
-
-            try:
-                sent.append(await attempt(kind))
-            except (TelegramUnavailable, TopicGone):
-                raise
-            except TelegramError as error:
-                if error.code != 400 or kind == "file":
-                    raise
-                sent.append(await attempt("file"))  # for example an unusual photo shape
-            if fits:
-                return sent
-            quoted = None
-        for part in parts:
-            sent.append(
-                await self.telegram.send_text(
-                    part.text,
-                    topic,
-                    entities=part.entities,
-                    reply_to=None if sent else quoted,
-                    silent=copy.silent,
-                )  # fmt: skip
+            caption = render.Rich(copy.head.text, copy.head.entities).add(copy.body)
+            shown = await self._show_media(
+                media, path, topic, caption if fits else render.Rich(), quoted, copy.silent, allowed
             )
-        return sent
+            done = 1
+            self.store.mark_shown(item, topic, shown, done, last=fits)
+            if fits:
+                return
+        start = done - 1 if media else done
+        head = render.Rich() if start else copy.head
+        parts = render.text_parts(head, copy.body[start:])
+        for number, (part, reached) in enumerate(parts, 1):
+            shown = await self.telegram.send_text(
+                part.text,
+                topic,
+                entities=part.entities,
+                reply_to=None if done else quoted,
+                silent=copy.silent,
+                allowed=allowed,
+            )
+            done = start + reached + (1 if media else 0)
+            self.store.mark_shown(item, topic, shown, done, last=number == len(parts))
+
+    async def _show_media(
+        self,
+        media: Media,
+        path: Path,
+        topic: int,
+        caption: render.Rich,
+        quoted: int | None,
+        silent: bool,
+        allowed: Allowed,
+    ) -> int:
+        name, mime = _file_name(media), media.mime or "application/octet-stream"
+
+        async def attempt(kind: str) -> int:
+            return await self.telegram.send_media(
+                kind, path, name, mime, topic, caption=caption.text, entities=caption.entities,
+                reply_to=quoted, silent=silent, allowed=allowed,
+            )  # fmt: skip
+
+        kind = media.kind
+        if kind == "photo" and path.stat().st_size > PHOTO_LIMIT:
+            kind = "file"
+        try:
+            return await attempt(kind)
+        except (TelegramUnavailable, TopicGone):
+            raise
+        except TelegramError as error:
+            if error.code != 400 or kind == "file":
+                raise
+            return await attempt("file")  # for example an unusual photo shape
 
     async def _name(self, user_id: int) -> str:
         if name := self.store.name(user_id):
@@ -572,6 +673,8 @@ class Bridge:
     async def _send(self, conversation_id: int) -> float | None:
         """Send a chat's messages in the order they were written."""
         while item := self.store.next_outgoing(conversation_id):
+            if not self._current and self.bale.online:
+                return None  # _resume starts it again
             if not self.bale.online:
                 for outbox_id in self.store.show_waiting(conversation_id):
                     self.statuses.kick(outbox_id)
@@ -592,8 +695,8 @@ class Bridge:
         if item.first_attempt is not None and await self._already_sent(item, peer):
             return
         conversation = self.store.conversation(item.conversation_id or 0)
-        if not conversation or conversation.state != "enabled":
-            self.store.fail(item.id, "Syncing is off for this chat.")
+        if not conversation or not self.store.wanted(item):
+            self._give_up(item)
             return
         reply = None
         if item.reply_to is not None:
@@ -609,7 +712,7 @@ class Bridge:
             content = text_content(item.text)
         started = self.store.begin_send(item)
         if started == "off":
-            self.store.fail(item.id, "Syncing is off for this chat.")
+            self._give_up(item)
         if started != "go":
             return
         try:
@@ -622,34 +725,58 @@ class Bridge:
         except (NoAnswer, NotConnected):
             self._retry_later(item, "uncertain", "checking")
         else:
-            self.store.mark_sent(item.id, date or now_ms(), self.bale.me)
+            self.store.mark_sent(item.id, date, self.bale.me)
+
+    def _give_up(self, item: Outgoing) -> None:
+        """Syncing was turned off after the owner wrote this. It must not go out any more."""
+        if item.first_attempt is None:
+            self.store.drop(item.id, "Syncing was turned off for this chat.")
+        else:
+            text = (
+                "Bale did not confirm this message before syncing was turned off. Check it there."
+            )
+            self.store.drop(item.id, text, unsure=True)
 
     async def _already_sent(self, item: Outgoing, peer: Peer) -> bool:
-        """Settle an earlier attempt by looking for its id in Bale's history."""
+        """Settle an earlier attempt by looking for its id in Bale's history.
+
+        Being there proves it arrived. Being absent proves nothing right after the attempt,
+        because history can lag behind, so that counts only once SETTLE seconds have passed.
+        """
         assert item.first_attempt is not None and item.bale_id
+        settled_in = SETTLE - (now_ms() - (item.last_attempt or item.first_attempt)) / 1000
+        unsure = "Bale may already have it. Check the chat in Bale before you try again."
         try:
             date = await self.bale.find_message(
                 peer, item.bale_id, item.first_attempt - CLOCK_MARGIN
             )
         except TooLong:
-            text = "Bale may already have it. Check the chat in Bale before you try again."
-            self.store.fail(item.id, text)
+            self.store.fail(item.id, unsure)
             return True
         except NotConnected:
             raise _Later from None
-        except (NoAnswer, Refused):
-            self._retry_later(item, "uncertain", "checking")
+        except (NoAnswer, Refused) as error:
+            if isinstance(error, Refused) and error.final:  # history will never answer
+                self.store.fail(item.id, unsure)
+                return True
+            self._check_later(item, _backoff(item.checks))
         if date is not None:
             self.store.mark_sent(item.id, date, self.bale.me)
             return True
+        if settled_in > 0:
+            self._check_later(item, settled_in)
         if item.attempts >= MAX_TRIES:
             self.store.fail(item.id, "Bale did not accept it after several tries.")
             return True
         return False
 
-    def _retry_later(self, item: Outgoing, state: str, show: str) -> None:
+    def _retry_later(self, item: Outgoing, state: str, show: str) -> NoReturn:
         delay = _backoff(item.attempts)
-        self.store.postpone(item.id, state, delay, show)
+        self.store.postpone(item.id, state, delay, show, check=False)
+        raise _Later(delay)
+
+    def _check_later(self, item: Outgoing, delay: float) -> NoReturn:
+        self.store.postpone(item.id, "uncertain", delay, "checking", check=True)
         raise _Later(delay)
 
     async def _media(self, item: Outgoing, file: dict[str, Any], peer: Peer, chat_type: int):
@@ -678,7 +805,7 @@ class Bridge:
                 return None
             finally:
                 path.unlink(missing_ok=True)
-            self.store.save_upload(item.id, media)
+            self.store.save_upload(item, media)
         return media_content(media, item.text, file["width"], file["height"], file["seconds"])
 
     # ---- status and read marks ----
@@ -722,7 +849,7 @@ class Bridge:
         conversation = self.store.conversation(conversation_id)
         if not conversation or conversation.state != "enabled" or not conversation.read_wanted:
             return None
-        if not self.bale.online:
+        if not self.bale.online or not self._current:
             return None
         try:
             await self.bale.mark_read(conversation.peer, conversation.read_wanted)

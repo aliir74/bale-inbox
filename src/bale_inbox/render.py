@@ -62,6 +62,9 @@ def panel(conversation: Conversation) -> tuple[Rich, Buttons]:
             at = datetime.fromtimestamp(conversation.read_done / 1000)
             text.add(f"\n\nMarked read on Bale up to {at:%b %-d, %H:%M}.")
         return text, [[action("Mark read on Bale", "read")], [action("Stop syncing", "ignore")]]
+    if conversation.state == "excluded":
+        text = Rich("Excluded in the settings. ").add(name, "bold").add(" is never synced.")
+        return text, []
     text = Rich("Ignored. New messages from ").add(name, "bold").add(" stay on Bale.")
     return text, [[action("Sync from now on", "sync")]]
 
@@ -83,6 +86,8 @@ def note(item: Outgoing) -> tuple[str, Buttons]:
     if status == "failed":
         text = f"❌ Not sent. {item.error}"
         return text, [[action("Try again", "retry"), action("Dismiss", "cancel")]]
+    if status == "unsure":
+        return f"⚠️ {item.error}", []
     return f"❌ Not sent. {item.error}", []
 
 
@@ -109,7 +114,9 @@ def bale_message(
         head.add("Forwarded", "italic").add("\n")
         content = message.quote.content
     elif message.quote and not quote_known:
-        head.add(_summary(message.quote.content), "blockquote").add("\n")
+        hidden = message.quote.date < conversation.hidden_before
+        summary = "[A message that is only on Bale]" if hidden else _summary(message.quote.content)
+        head.add(summary, "blockquote").add("\n")
     body = content.text
     if content.kind in ("empty", "unsupported"):
         body = "[This type of message can only be seen in Bale]"
@@ -132,22 +139,31 @@ def caption_fits(copy: Copy) -> bool:
     return utf16(copy.head.text + copy.body) <= CAPTION_LIMIT
 
 
-def text_parts(head: Rich, body: str) -> list[Rich]:
-    """Split at Telegram's limit. Joined together, the parts are exactly the original."""
-    parts: list[Rich] = []
+def text_parts(head: Rich, body: str) -> list[tuple[Rich, int]]:
+    """Split at Telegram's limit. Each part comes with the length of `body` it reaches.
+
+    Joined together, the parts are the original, except for blank space at the end that would
+    need a message of its own. Telegram refuses blank messages.
+    """
+    parts: list[tuple[Rich, int]] = []
     current = Rich(head.text, list(head.entities))
-    while body:
-        room = TEXT_LIMIT - utf16(current.text)
-        chunk = body
-        if utf16(body) > room:
-            chunk = _cut(body, room)
-        parts.append(current.add(chunk))
-        body = body[len(chunk) :]
-        current = Rich()
-    return parts or [current]
+    done = 0
+    while done < len(body):
+        chunk = body[done:]
+        if chunk.strip() or not parts:
+            chunk = _cut(chunk, TEXT_LIMIT - utf16(current.text))
+        done += len(chunk)
+        if parts and not chunk.strip():
+            parts[-1] = (parts[-1][0], done)
+        else:
+            parts.append((current.add(chunk), done))
+            current = Rich()
+    return parts or [(current, 0)]
 
 
 def _cut(text: str, room: int) -> str:
+    if utf16(text) <= room:
+        return text
     used = end = 0
     for char in text:
         used += 2 if ord(char) > 0xFFFF else 1

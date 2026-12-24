@@ -12,7 +12,7 @@ import sys
 import traceback
 
 _SECRETS = re.compile(
-    r"\b\d{6,}:[A-Za-z0-9_-]{30,}"  # Telegram bot token
+    r"(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}"  # Telegram bot token, also inside a URL
     r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"  # Bale session (JWT)
 )
 

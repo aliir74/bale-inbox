@@ -42,6 +42,7 @@ class Content:
 class Quote:
     message_id: int
     sender_id: int
+    date: int
     content: Content
 
 
@@ -126,7 +127,7 @@ def parse_message(message: Message) -> BaleMessage:
     quote = None
     try:
         if raw := message.sub(8):
-            quote = Quote(raw.loose_int(1), raw.int(3), parse_content(raw.sub(5)))
+            quote = Quote(raw.loose_int(1), raw.int(3), raw.loose_int(4), parse_content(raw.sub(5)))
     except WireError:
         pass
     return BaleMessage(message.int(2), message.int(1), message.int(3), content, quote)

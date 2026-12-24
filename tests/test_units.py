@@ -107,8 +107,17 @@ def test_split_text_joins_back_to_the_original():
     head = render.Rich().add("Omid", "bold").add("\n")
     for body in ("🌿" * 9000, "word " * 3000, "خط\n" * 4000, "x"):
         parts = render.text_parts(head, body)
-        assert "".join(p.text for p in parts) == head.text + body
-        assert all(0 < utf16(p.text) <= TEXT_LIMIT for p in parts)
+        assert "".join(p.text for p, _ in parts) == head.text + body
+        assert all(p.text.strip() and utf16(p.text) <= TEXT_LIMIT for p, _ in parts)
+        assert [len(head.text) + reached for _, reached in parts] == [
+            sum(len(p.text) for p, _ in parts[: n + 1]) for n in range(len(parts))
+        ]
+
+
+def test_blank_space_never_becomes_its_own_message():
+    body = "a" * 4090 + "\n" + " " * 5000
+    parts = render.text_parts(render.Rich(), body)
+    assert [(p.text.strip(), reached) for p, reached in parts] == [("a" * 4090, len(body))]
 
 
 # ---- logs ----
@@ -122,7 +131,8 @@ def test_logs_hide_tokens_and_exception_text(capsys):
         try:
             raise ValueError("private message text")
         except ValueError:
-            logging.getLogger("test").exception("Failed with %s and %s", TOKEN, token())
+            url = f"https://api.telegram.org/bot{TOKEN}/getMe"
+            logging.getLogger("test").exception("Failed with %s and %s", url, token())
             aiobale_logger.exception("Error while validating Update")
         sys.stderr.flush()
         written = capsys.readouterr().err
@@ -216,10 +226,10 @@ def test_delivered_text_leaves_the_file(tmp_path):
         message = BaleMessage(bale_id, 2001, date, content)
         assert store.ingest(store.conversation(chat.id), [message], 1001) == 1
         if rng.random() < 0.95:
-            store.mark_delivered(store.next_queued(chat.id), 5, [date])
+            store.mark_shown(store.next_queued(chat.id), 5, date, 1, last=True)
     assert b"PRIVATE" in path.read_bytes()
     while item := store.next_queued(chat.id):
-        store.mark_delivered(item, 5, [])
+        store.mark_shown(item, 5, item.date, 1, last=True)
     store.tidy()
     files = b"".join(p.read_bytes() for p in tmp_path.iterdir())
     store.close()

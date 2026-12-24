@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,13 @@ class TelegramUnavailable(TelegramError):
 
 class TopicGone(TelegramError):
     """The topic no longer exists, so nothing was shown in it."""
+
+
+class Withdrawn(Exception):
+    """The message was no longer wanted when its turn came. Nothing was sent."""
+
+
+Allowed = Callable[[], bool]
 
 
 _TOPIC_GONE = re.compile(r"thread not found|TOPIC_(ID_INVALID|DELETED|NOT_FOUND)", re.IGNORECASE)
@@ -94,13 +102,19 @@ class Telegram:
         *,
         file: tuple[str, Path, str, str] | None = None,
         timeout: float = 30,
+        allowed: Allowed | None = None,
     ) -> Any:
-        """Call one method. `file` is (field, path, file name, MIME type)."""
+        """Call one method. `file` is (field, path, file name, MIME type).
+
+        A message can wait a long time for its turn. `allowed` is asked right before it leaves.
+        """
         params = {k: v for k, v in (params or {}).items() if v is not None}
         paced = method.startswith("send")
         for _ in range(5):
             if paced:
                 await self._pacer.wait()
+            if allowed and not allowed():
+                raise Withdrawn
             status, answer = await self._post(method, params, file, timeout)
             if answer.get("ok"):
                 return answer.get("result")
@@ -168,12 +182,13 @@ class Telegram:
         reply_to: int | None = None,
         buttons: list[list[dict[str, str]]] | None = None,
         silent: bool = False,
+        allowed: Allowed | None = None,
     ) -> int:
         params = self._target(topic, reply_to, silent)
         params |= {"text": text, "entities": entities or None}
         if buttons:
             params["reply_markup"] = {"inline_keyboard": buttons}
-        return await self._sent("sendMessage", params, topic)
+        return await self._sent("sendMessage", params, topic, None, allowed)
 
     async def send_media(
         self,
@@ -187,6 +202,7 @@ class Telegram:
         entities: list[dict[str, Any]] | None = None,
         reply_to: int | None = None,
         silent: bool = False,
+        allowed: Allowed | None = None,
     ) -> int:
         method, field = {
             "photo": ("sendPhoto", "photo"),
@@ -197,7 +213,7 @@ class Telegram:
         }.get(kind, ("sendDocument", "document"))
         params = self._target(topic, reply_to, silent)
         params |= {"caption": caption or None, "caption_entities": entities or None}
-        return await self._sent(method, params, topic, (field, path, name, mime))
+        return await self._sent(method, params, topic, (field, path, name, mime), allowed)
 
     def _target(self, topic: int | None, reply_to: int | None, silent: bool) -> dict[str, Any]:
         reply = {"message_id": reply_to, "allow_sending_without_reply": True} if reply_to else None
@@ -213,12 +229,13 @@ class Telegram:
         method: str,
         params: dict[str, Any],
         topic: int | None,
-        file: tuple[str, Path, str, str] | None = None,
+        file: tuple[str, Path, str, str] | None,
+        allowed: Allowed | None,
     ) -> int:
-        message = await self.call(method, params, file=file, timeout=600 if file else 30)
-        landed = message.get("message_thread_id")
-        if topic is not None and landed is not None and landed != topic:
-            # Never leave one chat's message in another chat's topic.
+        timeout = 600 if file else 30
+        message = await self.call(method, params, file=file, timeout=timeout, allowed=allowed)
+        if topic is not None and message.get("message_thread_id") != topic:
+            # Never leave one chat's message in another chat's topic, or outside all of them.
             await self.delete(message["message_id"])
             raise TopicGone(400, "message landed in another topic")
         return message["message_id"]

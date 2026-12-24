@@ -39,6 +39,9 @@ class FakeTelegram:
     down: bool = False
     settings: dict = field(default_factory=dict)
     flood: int = 0
+    poll_delay: float = 0
+    fail_after: int | None = None  # accept this many messages, then fail one
+    unfiled: int = 0  # put this many messages outside any topic and leave the topic out
     misfile: int = 0  # accept this many messages for a missing topic, but file them elsewhere
     refuse_kinds: set[str] = field(default_factory=set)
     calls: list[str] = field(default_factory=list)
@@ -124,11 +127,11 @@ class FakeTelegram:
             for m in self.shown.values()
             if m.topic == topic
             and not m.buttons
-            and not m.text.startswith(("⏳", "❌", "Synced.", "Ignored.", "New message"))
+            and not m.text.startswith(("⏳", "❌", "⚠️", "Synced.", "Ignored.", "New message"))
         ]
 
     def notes(self) -> list[Shown]:
-        return [m for m in self.shown.values() if m.text.startswith(("⏳", "❌"))]
+        return [m for m in self.shown.values() if m.text.startswith(("⏳", "❌", "⚠️"))]
 
     def everything(self) -> str:
         """All text and file bytes Telegram has ever been given, for leak checks."""
@@ -171,6 +174,12 @@ class FakeTelegram:
             self.flood -= 1
             error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}
             return web.json_response({**error, "parameters": {"retry_after": 0.05}})
+        if self.fail_after is not None and method.startswith("send"):
+            self.fail_after -= 1
+            if self.fail_after < 0:
+                self.fail_after = None
+                error = {"ok": False, "error_code": 503, "description": "Service Unavailable"}
+                return web.json_response(error)
         try:
             result = await self._run(method, params, file, file_name)
         except ValueError as error:
@@ -217,7 +226,10 @@ class FakeTelegram:
                 return {"message_id": shown.id}
         assert method.startswith("send"), method
         topic = params.get("message_thread_id")
-        if self.misfile and topic is not None:
+        if self.unfiled and topic is not None:
+            self.unfiled -= 1
+            topic = None
+        elif self.misfile and topic is not None:
             self.misfile -= 1
             topic = 1
         elif topic is not None and topic not in self.topics:
@@ -241,9 +253,10 @@ class FakeTelegram:
         return {"message_id": shown.id, **({"message_thread_id": topic} if topic else {})}
 
     async def _get_updates(self, params: dict) -> list[dict]:
+        await asyncio.sleep(self.poll_delay)
         offset = params.get("offset") or 0
         self.updates = [u for u in self.updates if u["update_id"] >= offset]
-        if not self.updates:
+        if not self.updates and params.get("timeout"):
             self._news.clear()
             try:
                 async with asyncio.timeout(0.5):

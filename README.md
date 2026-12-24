@@ -10,7 +10,7 @@ Bale Inbox is a self-hosted bridge for reading and replying to Bale conversation
 ## How it works
 
 1. When someone writes to you on Bale, the bot creates a Telegram topic with the name of that person or group. It asks whether to sync the chat. The messages stay on Bale until you press **Sync**.
-2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You can change the choice at any time.
+2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions.
 3. What you send in a synced topic goes out at once from your own Bale account, exactly as written. Use Telegram's Reply to quote a message.
 
 Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Messages you send from the Bale app appear in the topic too. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
@@ -23,8 +23,9 @@ Your message shows its state:
 | 👍 | Bale has it |
 | ⏳ note | Waiting for Bale, or checking whether it arrived. You can cancel a message that was never tried. |
 | ❌ note | Not sent, with the reason. A failed send also has **Try again** and **Dismiss**. |
+| ⚠️ note | You turned syncing off before Bale confirmed this message. Check it in Bale. |
 
-If Bale is offline, messages wait on disk and go out in order when it returns. If the connection drops during a send, the bridge looks for the message in the chat's history before it tries again.
+If Bale is offline, messages wait on disk and go out in order when it returns. If the connection drops during a send, the bridge looks for the message in the chat's history. It sends again only if the message is still missing after 30 seconds. Later messages in that chat wait until this is settled.
 
 | Command | Where | What it does |
 |---|---|---|
@@ -86,7 +87,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
 - Stickers, polls and other special types are announced but not copied, and cannot be sent.
 - The first Sync and a long outage copy at most `CATCH_UP_LIMIT` messages for each chat.
-- Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale.
+- Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale, also when a later message quotes them.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start, or after Sync on an ignored chat, are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
 - If the Mac stops in the moment between showing a Bale message and recording it, that message can appear twice in Telegram.

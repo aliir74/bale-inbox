@@ -25,7 +25,7 @@ async def eventually(check, timeout: float = 8.0):
             if result := check():
                 return result
             problem = None
-        except (AssertionError, StopIteration) as error:
+        except (AssertionError, AttributeError, StopIteration) as error:  # not there yet
             problem = error
         if time.monotonic() > deadline:
             raise AssertionError(f"never happened: {problem or check}")
@@ -63,7 +63,7 @@ class World:
             ping_timeout=1,
             max_backoff=0.1,
         )
-        options = {"status_delay": 0.05, "poll_wait": 0, "sweep_seconds": 3600} | self.options
+        options = {"status_delay": 0.05, "poll_wait": 50, "sweep_seconds": 3600} | self.options
         self.bridge = Bridge(self.store, self.user, self._api, self.dir / "media", **options)
         self._task = asyncio.create_task(self.bridge.run())
         if wait:
@@ -107,6 +107,7 @@ class World:
 @pytest.fixture
 async def world(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "PAUSE", 0.2)
+    monkeypatch.setattr(bridge, "SETTLE", 0.5, raising=False)
     world = World(tmp_path)
     await world.open()
     try:
