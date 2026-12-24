@@ -1,0 +1,47 @@
+[project]
+name = "bale-inbox"
+version = "0.1.0"
+description = "Self-hosted bridge for reading and replying to Bale chats from a private Telegram bot"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # The PyPI name "aiobale" is an unrelated placeholder. Pin the reviewed commit.
+    "aiobale-py @ git+https://github.com/aminmadaniofficial/aiobale@036d87f0c96bd1fa312e041d050446567aa7c702",
+    "aiohttp>=3.9,<4",
+    "python-dotenv>=1.0",
+]
+
+[project.scripts]
+bale-inbox = "bale_inbox.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bale_inbox"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore:`json_encoders` is deprecated"]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-q --tb=short -n 4"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "ASYNC", "S608", "T20", "RUF006"]
+ignore = ["E501", "ASYNC109", "ASYNC240", "ASYNC250"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/bale_inbox/cli.py" = ["T20"]

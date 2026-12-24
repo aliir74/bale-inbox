@@ -1,0 +1,299 @@
+"""A small Telegram Bot API client. The bot token never appears in an error or a log line."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+DOWNLOAD_LIMIT = 20 * 1024 * 1024  # what the hosted Bot API lets a bot fetch
+UPLOAD_LIMIT = 50 * 1024 * 1024
+PHOTO_LIMIT = 10 * 1024 * 1024
+TEXT_LIMIT = 4096  # UTF-16 code units
+CAPTION_LIMIT = 1024
+
+
+class TelegramError(Exception):
+    def __init__(self, code: int, description: str) -> None:
+        super().__init__(f"Telegram error {code}: {description}")
+        self.code = code
+        self.description = description
+
+
+class TelegramUnavailable(TelegramError):
+    """No usable answer: a network problem, a server error or a flood limit."""
+
+
+class TopicGone(TelegramError):
+    """The topic no longer exists, so nothing was shown in it."""
+
+
+_TOPIC_GONE = re.compile(r"thread not found|TOPIC_(ID_INVALID|DELETED|NOT_FOUND)", re.IGNORECASE)
+
+
+class Pacer:
+    """Allow a short burst, then about one message per second, Telegram's per-chat limit."""
+
+    def __init__(self, rate: float = 1.0, burst: int = 20) -> None:
+        self._rate, self._burst = rate, burst
+        self._tokens, self._at = float(burst), time.monotonic()
+        self._blocked_until = 0.0
+        self._lock = asyncio.Lock()
+
+    def block(self, seconds: float) -> None:
+        self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
+
+    async def wait(self) -> None:
+        async with self._lock:
+            while True:
+                now = time.monotonic()
+                if now < self._blocked_until:
+                    await asyncio.sleep(self._blocked_until - now)
+                    continue
+                self._tokens = min(self._burst, self._tokens + (now - self._at) * self._rate)
+                self._at = now
+                if self._tokens >= 1:
+                    self._tokens -= 1
+                    return
+                await asyncio.sleep((1 - self._tokens) / self._rate)
+
+
+class Telegram:
+    def __init__(
+        self,
+        token: str,
+        owner: int,
+        *,
+        base: str = "https://api.telegram.org",
+        pacer: Pacer | None = None,
+    ) -> None:
+        self._token, self._base = token, base.rstrip("/")
+        self.owner = owner
+        self._pacer = pacer or Pacer()
+        self._http: aiohttp.ClientSession | None = None
+
+    async def close(self) -> None:
+        if self._http:
+            await self._http.close()
+            self._http = None
+
+    def _session(self) -> aiohttp.ClientSession:
+        if self._http is None:
+            self._http = aiohttp.ClientSession()
+        return self._http
+
+    async def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        file: tuple[str, Path, str, str] | None = None,
+        timeout: float = 30,
+    ) -> Any:
+        """Call one method. `file` is (field, path, file name, MIME type)."""
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        paced = method.startswith("send")
+        for _ in range(5):
+            if paced:
+                await self._pacer.wait()
+            status, answer = await self._post(method, params, file, timeout)
+            if answer.get("ok"):
+                return answer.get("result")
+            code = int(answer.get("error_code") or status)
+            description = str(answer.get("description") or "no description")
+            if code == 429:
+                delay = float((answer.get("parameters") or {}).get("retry_after", 5))
+                self._pacer.block(delay)
+                if not paced:
+                    await asyncio.sleep(delay)
+                continue
+            if code >= 500:
+                raise TelegramUnavailable(code, description)
+            if code == 400 and _TOPIC_GONE.search(description):
+                raise TopicGone(code, description)
+            raise TelegramError(code, description)
+        raise TelegramUnavailable(429, "flood limit")
+
+    async def _post(
+        self,
+        method: str,
+        params: dict[str, Any],
+        file: tuple[str, Path, str, str] | None,
+        timeout: float,
+    ) -> tuple[int, dict[str, Any]]:
+        url = f"{self._base}/bot{self._token}/{method}"
+        limit = aiohttp.ClientTimeout(total=timeout, sock_connect=15)
+        try:
+            if file is None:
+                return await self._answer(self._session().post(url, json=params, timeout=limit))
+            field, path, name, mime = file
+            with path.open("rb") as source:
+                form = aiohttp.FormData()
+                for key, value in params.items():
+                    form.add_field(key, value if isinstance(value, str) else json.dumps(value))
+                form.add_field(field, source, filename=name, content_type=mime)
+                return await self._answer(self._session().post(url, data=form, timeout=limit))
+        except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as error:
+            # aiohttp errors can carry the URL, and the URL carries the token.
+            raise TelegramUnavailable(0, type(error).__name__) from None
+
+    @staticmethod
+    async def _answer(request: Any) -> tuple[int, dict[str, Any]]:
+        async with request as response:
+            answer = await response.json(content_type=None)
+            return response.status, answer if isinstance(answer, dict) else {}
+
+    async def updates(self, offset: int | None, wait: int) -> list[dict[str, Any]]:
+        return await self.call(
+            "getUpdates",
+            {
+                "offset": offset,
+                "timeout": wait,
+                "allowed_updates": ["message", "edited_message", "callback_query"],
+            },
+            timeout=wait + 20,
+        )
+
+    async def send_text(
+        self,
+        text: str,
+        topic: int | None = None,
+        *,
+        entities: list[dict[str, Any]] | None = None,
+        reply_to: int | None = None,
+        buttons: list[list[dict[str, str]]] | None = None,
+        silent: bool = False,
+    ) -> int:
+        params = self._target(topic, reply_to, silent)
+        params |= {"text": text, "entities": entities or None}
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": buttons}
+        return await self._sent("sendMessage", params, topic)
+
+    async def send_media(
+        self,
+        kind: str,
+        path: Path,
+        name: str,
+        mime: str,
+        topic: int,
+        *,
+        caption: str = "",
+        entities: list[dict[str, Any]] | None = None,
+        reply_to: int | None = None,
+        silent: bool = False,
+    ) -> int:
+        method, field = {
+            "photo": ("sendPhoto", "photo"),
+            "video": ("sendVideo", "video"),
+            "gif": ("sendAnimation", "animation"),
+            "voice": ("sendVoice", "voice"),
+            "audio": ("sendAudio", "audio"),
+        }.get(kind, ("sendDocument", "document"))
+        params = self._target(topic, reply_to, silent)
+        params |= {"caption": caption or None, "caption_entities": entities or None}
+        return await self._sent(method, params, topic, (field, path, name, mime))
+
+    def _target(self, topic: int | None, reply_to: int | None, silent: bool) -> dict[str, Any]:
+        reply = {"message_id": reply_to, "allow_sending_without_reply": True} if reply_to else None
+        return {
+            "chat_id": self.owner,
+            "message_thread_id": topic,
+            "reply_parameters": reply,
+            "disable_notification": silent or None,
+        }
+
+    async def _sent(
+        self,
+        method: str,
+        params: dict[str, Any],
+        topic: int | None,
+        file: tuple[str, Path, str, str] | None = None,
+    ) -> int:
+        message = await self.call(method, params, file=file, timeout=600 if file else 30)
+        landed = message.get("message_thread_id")
+        if topic is not None and landed is not None and landed != topic:
+            # Never leave one chat's message in another chat's topic.
+            await self.delete(message["message_id"])
+            raise TopicGone(400, "message landed in another topic")
+        return message["message_id"]
+
+    async def edit_text(
+        self,
+        message_id: int,
+        text: str,
+        *,
+        entities: list[dict[str, Any]] | None = None,
+        buttons: list[list[dict[str, str]]] | None = None,
+    ) -> bool:
+        """Edit a message of the bot. False if the message is gone."""
+        try:
+            await self.call(
+                "editMessageText",
+                {
+                    "chat_id": self.owner,
+                    "message_id": message_id,
+                    "text": text,
+                    "entities": entities or None,
+                    "reply_markup": {"inline_keyboard": buttons or []},
+                },
+            )
+        except TelegramUnavailable:
+            raise
+        except TelegramError as error:
+            return "not modified" in error.description
+        return True
+
+    async def delete(self, message_id: int) -> None:
+        await self._quiet("deleteMessage", {"chat_id": self.owner, "message_id": message_id})
+
+    async def react(self, message_id: int, emoji: str | None) -> None:
+        reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []
+        await self._quiet(
+            "setMessageReaction",
+            {"chat_id": self.owner, "message_id": message_id, "reaction": reaction},
+        )
+
+    async def answer(self, callback_id: str, text: str) -> None:
+        await self._quiet("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
+
+    async def _quiet(self, method: str, params: dict[str, Any]) -> None:
+        """For cosmetic calls: a refusal, such as a message that is gone, does not matter."""
+        try:
+            await self.call(method, params)
+        except TelegramUnavailable:
+            raise
+        except TelegramError:
+            pass
+
+    async def create_topic(self, name: str) -> int:
+        topic = await self.call("createForumTopic", {"chat_id": self.owner, "name": name})
+        return topic["message_thread_id"]
+
+    async def download(self, file_id: str, path: Path) -> None:
+        info = await self.call("getFile", {"file_id": file_id})
+        url = f"{self._base}/file/bot{self._token}/{info['file_path']}"
+        size = 0
+        try:
+            limit = aiohttp.ClientTimeout(total=600, sock_connect=15)
+            async with self._session().get(url, timeout=limit) as response:
+                if response.status != 200:
+                    raise TelegramUnavailable(response.status, "file download failed")
+                with path.open("wb") as target:
+                    async for chunk in response.content.iter_chunked(65536):
+                        size += len(chunk)
+                        if size > DOWNLOAD_LIMIT:
+                            raise TelegramError(400, "file is too big")
+                        target.write(chunk)
+        except (aiohttp.ClientError, OSError, TimeoutError) as error:
+            raise TelegramUnavailable(0, type(error).__name__) from None
+
+
+def utf16(text: str) -> int:
+    """Length in UTF-16 code units, the unit of every Telegram limit and entity offset."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2

@@ -1,0 +1,161 @@
+"""Everything the owner reads: panels, notes and the Telegram form of a Bale message."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from .bale.models import GROUP, BaleMessage, Content, Media
+from .store import Conversation, Outgoing
+from .telegram import CAPTION_LIMIT, TEXT_LIMIT, utf16
+
+Buttons = list[list[dict[str, str]]]
+
+NAMES = {
+    "photo": "photo",
+    "video": "video",
+    "voice": "voice message",
+    "gif": "GIF",
+    "audio": "audio file",
+    "file": "file",
+}
+
+
+@dataclass
+class Rich:
+    """Text with bold and quote entities. Telegram never parses the text itself."""
+
+    text: str = ""
+    entities: list[dict[str, Any]] = field(default_factory=list)
+
+    def add(self, text: str, style: str | None = None) -> Rich:
+        if style and text:
+            self.entities.append({"type": style, "offset": utf16(self.text), "length": utf16(text)})
+        self.text += text
+        return self
+
+
+def button(text: str, data: str) -> dict[str, str]:
+    return {"text": text, "callback_data": data}
+
+
+def topic_name(conversation: Conversation) -> str:
+    return conversation.title.strip()[:128] or "Unnamed Bale chat"
+
+
+def panel(conversation: Conversation) -> tuple[Rich, Buttons]:
+    def action(label: str, verb: str) -> dict[str, str]:
+        return button(label, f"c:{conversation.id}:{conversation.nonce}:{verb}")
+
+    name = topic_name(conversation)
+    if conversation.state == "pending":
+        text = Rich("New message in " if conversation.peer_type == GROUP else "New message from ")
+        text.add(name, "bold").add(
+            " on Bale.\n\nSync this chat here? Its messages stay on Bale until you press Sync."
+        )
+        return text, [[action("Sync", "sync"), action("Ignore", "ignore")]]
+    if conversation.state == "enabled":
+        text = Rich("Synced. What you send in this topic goes to ").add(name, "bold")
+        text.add(" on Bale right away.")
+        if conversation.read_done:
+            at = datetime.fromtimestamp(conversation.read_done / 1000)
+            text.add(f"\n\nMarked read on Bale up to {at:%b %-d, %H:%M}.")
+        return text, [[action("Mark read on Bale", "read")], [action("Stop syncing", "ignore")]]
+    text = Rich("Ignored. New messages from ").add(name, "bold").add(" stay on Bale.")
+    return text, [[action("Sync from now on", "sync")]]
+
+
+def note(item: Outgoing) -> tuple[str, Buttons]:
+    """The reply under an owner's message that is not simply sent."""
+
+    def action(label: str, verb: str) -> dict[str, str]:
+        return button(label, f"o:{item.id}:{verb}")
+
+    status = item.show.split(":")[0]
+    if status == "waiting":
+        if item.first_attempt is None:
+            text = "⏳ Not sent yet. It goes out when Bale is reachable."
+            return text, [[action("Cancel", "cancel")]]
+        return "⏳ Not sent yet. Trying again.", []
+    if status == "checking":
+        return "⏳ Bale did not confirm this message. Checking before any retry.", []
+    if status == "failed":
+        text = f"❌ Not sent. {item.error}"
+        return text, [[action("Try again", "retry"), action("Dismiss", "cancel")]]
+    return f"❌ Not sent. {item.error}", []
+
+
+@dataclass
+class Copy:
+    """How one Bale message appears in Telegram."""
+
+    head: Rich  # label and quote, shown before the body
+    body: str
+    media: Media | None
+    silent: bool
+
+
+def bale_message(
+    conversation: Conversation, message: BaleMessage, me: int, name: str, quote_known: bool
+) -> Copy:
+    head = Rich()
+    content = message.content
+    if message.sender_id == me:
+        head.add("You, from Bale", "bold").add("\n")
+    elif conversation.peer_type == GROUP:
+        head.add(name, "bold").add("\n")
+    if content.kind == "empty" and message.quote:  # Bale's form of a forwarded message
+        head.add("Forwarded", "italic").add("\n")
+        content = message.quote.content
+    elif message.quote and not quote_known:
+        head.add(_summary(message.quote.content), "blockquote").add("\n")
+    body = content.text
+    if content.kind in ("empty", "unsupported"):
+        body = "[This type of message can only be seen in Bale]"
+    elif not content.media and not body.strip():
+        body = "[Blank message]"
+    return Copy(head, body, content.media, message.sender_id == me)
+
+
+def _summary(content: Content) -> str:
+    text = " ".join(content.text.split())
+    if len(text) > 120:
+        text = text[:120] + "…"
+    if content.media:
+        label = f"[{NAMES[content.media.kind]}]"
+        return f"{label} {text}".strip()
+    return text or "[message]"
+
+
+def caption_fits(copy: Copy) -> bool:
+    return utf16(copy.head.text + copy.body) <= CAPTION_LIMIT
+
+
+def text_parts(head: Rich, body: str) -> list[Rich]:
+    """Split at Telegram's limit. Joined together, the parts are exactly the original."""
+    parts: list[Rich] = []
+    current = Rich(head.text, list(head.entities))
+    while body:
+        room = TEXT_LIMIT - utf16(current.text)
+        chunk = body
+        if utf16(body) > room:
+            chunk = _cut(body, room)
+        parts.append(current.add(chunk))
+        body = body[len(chunk) :]
+        current = Rich()
+    return parts or [current]
+
+
+def _cut(text: str, room: int) -> str:
+    used = end = 0
+    for char in text:
+        used += 2 if ord(char) > 0xFFFF else 1
+        if used > room:
+            break
+        end += 1
+    for mark in ("\n", " "):
+        at = text.rfind(mark, end // 2, end)
+        if at > 0:
+            return text[: at + 1]
+    return text[:end]
