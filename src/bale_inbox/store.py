@@ -16,7 +16,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +91,7 @@ CREATE TABLE outbox (
     uploaded TEXT,
     reply_to INTEGER,
     first_attempt INTEGER,
-    last_attempt INTEGER,
+    last_attempt INTEGER,                 -- when the last attempt ended, as far as known
     attempts INTEGER NOT NULL DEFAULT 0,  -- sends that did not succeed
     checks INTEGER NOT NULL DEFAULT 0,    -- lookups in history since the last attempt
     not_before REAL NOT NULL DEFAULT 0,
@@ -539,13 +539,18 @@ class Store:
                 if message.sender_id != me and message.content.kind != "service":
                     trim = False
                 skip = trim or message.content.kind == "service"
+                quote = message.quote
+                if quote and quote.date < current.hidden_before and message.content.kind != "empty":
+                    # From the time the chat was ignored. A forward is different: someone chose
+                    # to send that text again now.
+                    quote = replace(quote, content=Content("empty"))
                 payload = (
                     None
                     if skip
                     else json.dumps(
                         {
                             "content": asdict(message.content),
-                            "quote": asdict(message.quote) if message.quote else None,
+                            "quote": asdict(quote) if quote else None,
                         },
                         ensure_ascii=False,
                     )
@@ -606,7 +611,8 @@ class Store:
         forwarded = data["content"]["kind"] == "empty" and data["quote"]
         (data["quote"] if forwarded else data)["content"] = asdict(Content("text", text))
         self._run(
-            "UPDATE messages SET payload = ? WHERE conversation_id = ? AND bale_id = ?",
+            "UPDATE messages SET payload = ?"
+            " WHERE conversation_id = ? AND bale_id = ? AND state = 'queued'",
             json.dumps(data, ensure_ascii=False),
             item.conversation_id,
             item.bale_id,
@@ -788,12 +794,14 @@ class Store:
         """Wait before the next step. Counts a lookup if `check`, otherwise a failed attempt."""
         self._run(
             "UPDATE outbox SET state = ?, not_before = ?, show = ?, attempts = attempts + ?,"
-            " checks = checks + ? WHERE id = ? AND state IN ('queued', 'sending', 'uncertain')",
+            " checks = checks + ?, last_attempt = CASE WHEN state = 'sending' THEN ?"
+            " ELSE last_attempt END WHERE id = ? AND state IN ('queued', 'sending', 'uncertain')",
             state,
             time.time() + delay,
             show,
             not check,
             check,
+            now_ms(),
             outbox_id,
         )
 
@@ -889,7 +897,10 @@ class Store:
 
     def recover(self) -> None:
         """After a crash, a send in progress may or may not have happened."""
-        self._run("UPDATE outbox SET state = 'uncertain' WHERE state = 'sending'")
+        self._run(
+            "UPDATE outbox SET state = 'uncertain', last_attempt = ? WHERE state = 'sending'",
+            now_ms(),
+        )
 
     # ---- work lists ----
 

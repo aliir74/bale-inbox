@@ -159,7 +159,12 @@ class Telegram:
     @staticmethod
     async def _answer(request: Any) -> tuple[int, dict[str, Any]]:
         async with request as response:
-            answer = await response.json(content_type=None)
+            try:
+                answer = await response.json(content_type=None)
+            except ValueError:
+                if response.status != 413:  # a proxy's "too large" is final, the rest may pass
+                    raise
+                answer = {}
             return response.status, answer if isinstance(answer, dict) else {}
 
     async def updates(self, offset: int | None, wait: int) -> list[dict[str, Any]]:

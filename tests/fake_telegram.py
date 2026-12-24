@@ -44,6 +44,7 @@ class FakeTelegram:
     unfiled: int = 0  # put this many messages outside any topic and leave the topic out
     misfile: int = 0  # accept this many messages for a missing topic, but file them elsewhere
     refuse_kinds: set[str] = field(default_factory=set)
+    proxy_error: int | None = None  # a server in between refuses one upload with an HTML page
     calls: list[str] = field(default_factory=list)
     next_id: int = 100
     next_update: int = 5000
@@ -170,6 +171,9 @@ class FakeTelegram:
         self.calls.append(method)
         if method != "getUpdates":
             self.log += json.dumps(params, ensure_ascii=False) + file.decode("latin-1")
+        if self.proxy_error and file:
+            status, self.proxy_error = self.proxy_error, None
+            return web.Response(status=status, text="<html>refused</html>")
         if self.flood and method.startswith("send"):
             self.flood -= 1
             error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}

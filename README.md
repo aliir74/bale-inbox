@@ -90,6 +90,10 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale, also when a later message quotes them.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start, or after Sync on an ignored chat, are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
+- Ignore and Cancel stop everything that has not left yet. A message that is on its way at that moment cannot be called back.
+- Chats are checked for bots and official accounts once, when they first appear. An id in `BALE_EXCLUDED_USER_IDS` also applies to known chats, and removing it later does not bring such a chat back.
+- If you replace a waiting file while the old one is uploading and Bale refuses the old one, the new one is marked as not sent too. Send it again.
+- More than 4,000 blank characters in a row are shortened in Telegram.
 - If the Mac stops in the moment between showing a Bale message and recording it, that message can appear twice in Telegram.
 
 ## Development
@@ -108,11 +112,12 @@ These points come from aiobale's source and Telegram's documentation, and need a
 
 - Whether Bale ignores a second message with an id it already has. The bridge does not rely on it, but it would make retries safer.
 - The order and paging of Bale's history and chat list, and which update announces your own messages from another device.
+- Whether history can show a message much later than newer ones. The bridge reads two minutes back again each time. A message that appears later than that could be missed, or covered by a read mark.
 - Whether a read mark with a date covers only messages up to that date.
 - Sending to large groups, quoted replies, forwarded messages, and media length and previews in the Bale apps.
 - Bale's text length limit and error codes.
 - Whether the official badge covers every service account. Add missed ones to `BALE_EXCLUDED_USER_IDS`.
-- Topics, reactions and replies in a private bot chat, and Telegram's error after a topic is deleted.
+- Topics, reactions and replies in a private bot chat, whether Telegram names the topic in every answer and button press, and its error after a topic is deleted.
 - Login, and long connections from outside Iran.
 
 ## Support This Project

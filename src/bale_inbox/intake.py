@@ -191,6 +191,9 @@ class Intake:
 
     def _decide(self, conversation_id: int, verb: str) -> tuple[str, list[Action]]:
         key = (conversation_id,)
+        conversation = self._store.conversation(conversation_id)
+        if conversation and conversation.state == "excluded":
+            return "This chat is excluded in the settings.", []
         if verb == "sync":
             if self._store.enable(conversation_id):
                 return "Syncing this chat.", [Action("panel", key), Action("sync", key)]
@@ -286,11 +289,11 @@ def _draft(message: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     entities = message.get("entities") or message.get("caption_entities") or []
     if any(e.get("type") == "text_link" for e in entities):
         raise _Rejected("It has a link hidden behind text. Paste the address itself.")
+    text = message.get("text") or message.get("caption") or ""
+    if text.startswith("/"):  # in a caption, or because an edit put it there
+        raise _Rejected(COMMAND)
     if "text" in message:
-        if message["text"].startswith("/"):  # an edit can turn a message into a command
-            raise _Rejected(COMMAND)
-        return message["text"], None
-    caption = message.get("caption") or ""
+        return text, None
     found = next((entry for entry in _FILES if message.get(entry[0])), None)
     if found:
         field, kind, name, mime = found
@@ -302,7 +305,7 @@ def _draft(message: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         raise _Rejected("Only text, photos, videos, audio and files can go to Bale.")
     if source.get("file_size", 0) > DOWNLOAD_LIMIT:
         raise _Rejected("Telegram bots cannot fetch files over 20 MB. Send it from Bale.")
-    return caption, {
+    return text, {
         "kind": kind,
         "file_id": source["file_id"],
         "name": source.get("file_name") or name,

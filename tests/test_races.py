@@ -11,6 +11,7 @@ from fake_telegram import OWNER
 from pb import pb
 
 from bale_inbox import bridge, lanes
+from bale_inbox.bale.wire import Message
 from bale_inbox.intake import Intake
 from bale_inbox.store import Store
 
@@ -30,6 +31,15 @@ async def ignore(world: World, name: str = "Sara") -> None:
 async def resync(world: World, name: str = "Sara") -> None:
     world.telegram.press(world.telegram.panel(name), "Sync from now on")
     await eventually(lambda: world.telegram.panel(name).text.startswith("Synced"))
+
+
+def said(world: World) -> list[str]:
+    return [m.text for m in world.telegram.shown.values()]
+
+
+def stored_texts(world: World) -> list[str]:
+    """Message content that is in the database right now."""
+    return [r[0] for r in world.store._all("SELECT payload FROM messages WHERE payload NOT NULL")]
 
 
 def edit(world: World, topic: int, message_id: int, **content) -> None:
@@ -172,6 +182,8 @@ async def test_a_later_exclusion_applies_to_known_chats(world, state):
     await world.bale.write(SARA, SARA.id, SECRET)
     await eventually(lambda: "This button is out of date." in world.telegram.answers)
     await eventually(lambda: "never synced" in world.telegram.shown[old.id].text)
+    world.telegram.send(old.topic, "/sync")
+    await eventually(lambda: "This chat is excluded in the settings." in said(world))
     await world.quiet()
     assert SECRET not in world.telegram.everything()
 
@@ -204,8 +216,8 @@ async def test_an_edit_during_an_upload_sends_the_new_file(world):
     await eventually(lambda: world.store.outgoing_by_telegram(message["message_id"]).text == "new")
     upload.set()
     await eventually(lambda: world.bale.texts(SARA)[1:] == ["<new.txt> new"])
-    sent = world.bale.chats[SARA][-1].content
-    assert world.bale.files[max(world.bale.files)] == b"new file" and b"new.txt" in sent
+    sent = Message(world.bale.chats[SARA][-1].content).sub(4)
+    assert world.bale.files[sent.int(1)] == b"new file"
 
 
 async def test_a_quote_does_not_reveal_an_ignored_message(world):
@@ -215,10 +227,82 @@ async def test_a_quote_does_not_reveal_an_ignored_message(world):
     private = await world.bale.write(SARA, SARA.id, SECRET)
     await resync(world)
     world.bale.clock += 10_000
+    world._api._pacer.block(0.5)
     await world.bale.write(SARA, SARA.id, "about that", quote=private)
+    assert SECRET not in str(await eventually(lambda: stored_texts(world)))
     await eventually(lambda: "about that" in world.telegram.chat("Sara")[-1])
     assert "only on Bale" in world.telegram.chat("Sara")[-1]
     assert SECRET not in world.telegram.everything()
+
+
+async def test_a_caption_that_looks_like_a_command_stays_here(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.telegram.files["f"] = b"file"
+    file = {"file_id": "f", "file_size": 4, "file_name": "a.txt"}
+    world.telegram.feed(message=world.telegram.message(topic, document=file, caption="/secret"))
+    await eventually(lambda: len(world.telegram.notes()) == 1)
+    await bale_down(world)
+    message = world.telegram.message(topic, document=file, caption="fine")
+    world.telegram.feed(message=message)
+    await eventually(lambda: len(world.telegram.notes()) == 2)
+    edit(world, topic, message["message_id"], document=file, caption="/secret")
+    await eventually(lambda: sum("commands" in n.text for n in world.telegram.notes()) == 2)
+    world.bale.down = False
+    await eventually(lambda: world.user.online)
+    await world.quiet()
+    assert world.bale.sends == []
+
+
+async def test_a_waiting_delivery_stops_until_the_decisions_are_read(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world._api._pacer.block(1)
+    await world.bale.write(SARA, SARA.id, SECRET)
+    await eventually(lambda: world.store.counts()["to_telegram"] == 1)
+    await asyncio.sleep(0.1)  # the delivery is now waiting its turn
+    world.telegram.poll_delay = 1.5
+    await world.bale.disconnect()
+    await eventually(lambda: not world.bridge._current)
+    world.telegram.send(topic, "/ignore")
+    await eventually(lambda: world.store.by_topic(topic).state == "ignored")
+    await world.quiet()
+    assert SECRET not in world.telegram.everything()
+
+
+async def test_an_upload_is_not_sent_until_the_decisions_are_read(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.telegram.files["f"] = b"file"
+    upload = world.bale.gates["GetNasimFileUploadUrl"] = asyncio.Event()
+    file = {"file_id": "f", "file_size": 4, "file_name": "a.txt"}
+    world.telegram.feed(message=world.telegram.message(topic, document=file))
+    await eventually(lambda: "GetNasimFileUploadUrl" in world.bale.requests)
+    world.telegram.down = True
+    world.telegram.feed()  # ends the poll under way, and the next one fails
+    await eventually(lambda: not world.bridge._current)
+    world.telegram.send(topic, "/ignore")
+    upload.set()
+    await eventually(lambda: world.bale.files)
+    await world.quiet()
+    world.telegram.down = False
+    await eventually(lambda: world.store.by_topic(topic).state == "ignored")
+    await world.quiet()
+    assert world.bale.sends == []
+
+
+async def test_a_failed_download_stores_nothing_after_ignore(world, monkeypatch):
+    monkeypatch.setattr(bridge, "UPLOAD_LIMIT", 10)
+    await world.start()
+    await world.sync(SARA, "Sara")
+    world.bale.files[7] = b"x" * 20  # more than Bale says
+    download = world.bale.gates["GetNasimFileUrl"] = asyncio.Event()
+    await world.bale.write(SARA, SARA.id, document(7, "a.txt", "text/plain", 5, None, SECRET))
+    await eventually(lambda: "GetNasimFileUrl" in world.bale.requests)
+    await ignore(world)
+    download.set()
+    await world.quiet()
+    assert stored_texts(world) == [] and SECRET not in world.telegram.everything()
 
 
 # ---- proof before a second send ----
@@ -229,7 +313,7 @@ async def test_a_sent_message_is_found_even_on_a_page_border(world):
     topic = await world.sync(SARA, "Sara")
     world.bale.lose_answers = 1
     world.bale.push = False
-    world.telegram.send(topic, "once")
+    message = world.telegram.send(topic, "once")
     await eventually(lambda: world.bale.sends)
     sent = world.bale.chats[SARA][-1]
     for number in range(20):  # exactly one page, whose oldest message has the same date
@@ -238,9 +322,66 @@ async def test_a_sent_message_is_found_even_on_a_page_border(world):
             Stored(7 * 10**15 + number, SARA.id, date, pb(text(f"n{number}")))
         )
     world.bale.clock = sent.date + 60_000
-    await eventually(lambda: world.store.counts()["to_bale"] == 0, 15)
+    await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
     await world.quiet()
     assert len(world.bale.sends) == 1
+
+
+async def test_history_that_cannot_be_paged_is_no_proof(world):
+    """Bale pages by date, so a full page of one date hides everything before it."""
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.bale.lose_answers = 1
+    world.bale.push = False
+    world.telegram.send(topic, "once")
+    await eventually(lambda: world.bale.sends)
+    sent = world.bale.chats[SARA][-1]
+    for number in range(60):
+        world.bale.chats[SARA].append(
+            Stored(7 * 10**15 + number, SARA.id, sent.date, pb(text(f"n{number}")))
+        )
+    await eventually(
+        lambda: any("Check the chat in Bale" in n.text for n in world.telegram.notes())
+    )
+    await world.quiet(0.8)
+    assert len(world.bale.sends) == 1
+
+
+async def test_waiting_time_starts_when_the_attempt_ends(world, monkeypatch):
+    """Bale can accept a message just before the request times out."""
+    monkeypatch.setattr(bridge, "_backoff", lambda tries: 0.1)
+    monkeypatch.setattr(bridge, "SETTLE", 0.8)
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.bale.push = False
+    world.bale.lose_answers = 1
+    accept = world.bale.gates["SendMessage"] = asyncio.Event()
+    message = world.telegram.send(topic, "once")
+    await eventually(lambda: "SendMessage" in world.bale.requests)
+    item = lambda: world.store.outgoing_by_telegram(message)  # noqa: E731
+    world.bale.hidden = {item().bale_id}
+    await asyncio.sleep(0.9)
+    accept.set()
+    await eventually(lambda: item().checks or len(world.bale.sends) > 1)
+    await asyncio.sleep(0.2)
+    world.bale.hidden = set()
+    await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
+    assert len(world.bale.sends) == 1
+
+
+async def test_an_unanswered_check_does_not_block_a_new_decision(world, monkeypatch):
+    monkeypatch.setattr(bridge, "_backoff", lambda tries: 0.05)
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.bale.lose_requests = 1
+    world.bale.refuse_history[SARA] = (14, "Unavailable")
+    world.telegram.send(topic, "before ignore")
+    await eventually(lambda: any("Checking" in n.text for n in world.telegram.notes()))
+    await ignore(world)
+    await resync(world)
+    world.telegram.send(topic, "after sync")
+    await eventually(lambda: world.bale.texts(SARA) == ["hello", "after sync"])
+    await eventually(lambda: any("⚠️" in n.text for n in world.telegram.notes()))
 
 
 async def test_late_history_does_not_cause_a_second_send(world, monkeypatch):
@@ -307,6 +448,26 @@ async def test_a_message_that_history_shows_late_still_arrives(world, monkeypatc
     world.bale.chats[SARA].insert(1, late)
     await world.bale.announce(SARA, late)
     await eventually(lambda: "late" in world.telegram.chat("Sara"))
+
+
+async def test_a_late_message_that_was_not_announced_still_arrives(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    late = await world.bale.write(SARA, SARA.id, "late", announce=False)
+    world.bale.hidden = {late.id}
+    await world.bale.write(SARA, SARA.id, "newer")
+    await eventually(lambda: "newer" in world.telegram.chat("Sara"))
+    world.bale.hidden = set()
+    await world.bale.write(SARA, SARA.id, "newest")
+    await eventually(lambda: world.telegram.chat("Sara") == ["hello", "newer", "late", "newest"])
+
+
+async def test_a_failed_panel_does_not_strand_waiting_messages(world):
+    await world.start()
+    world.telegram.delete_topic(await world.sync(SARA, "Sara"))
+    world.telegram.fail_after = 1  # the delivery finds no topic, then the new panel fails
+    await world.bale.write(SARA, SARA.id, "waiting")
+    await eventually(lambda: "waiting" in world.telegram.chat("Sara"))
 
 
 async def test_a_long_message_continues_where_it_stopped(world):
@@ -379,6 +540,20 @@ async def test_a_message_outside_every_topic_is_taken_back(world):
     await world.bale.write(SARA, SARA.id, "for Sara's topic only")
     await eventually(lambda: "for Sara's topic only" in world.telegram.chat("Sara"))
     assert all(m.topic in world.telegram.topics for m in world.telegram.shown.values())
+
+
+@pytest.mark.parametrize(
+    ("status", "shown"), [(413, "[Telegram could not show"), (502, "<document>")]
+)
+async def test_an_error_page_does_not_block_the_chat(world, status, shown):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    world.bale.files[7] = b"file"
+    world.telegram.proxy_error = status
+    await world.bale.write(SARA, SARA.id, document(7, "a.txt", "text/plain", 4, None))
+    await world.bale.write(SARA, SARA.id, "next")
+    await eventually(lambda: world.telegram.chat("Sara")[-1] == "next")
+    assert world.telegram.chat("Sara")[1].startswith(shown)
 
 
 async def test_topics_are_not_created_in_a_loop(world):

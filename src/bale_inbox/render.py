@@ -114,9 +114,7 @@ def bale_message(
         head.add("Forwarded", "italic").add("\n")
         content = message.quote.content
     elif message.quote and not quote_known:
-        hidden = message.quote.date < conversation.hidden_before
-        summary = "[A message that is only on Bale]" if hidden else _summary(message.quote.content)
-        head.add(summary, "blockquote").add("\n")
+        head.add(_summary(message.quote.content), "blockquote").add("\n")
     body = content.text
     if content.kind in ("empty", "unsupported"):
         body = "[This type of message can only be seen in Bale]"
@@ -126,6 +124,8 @@ def bale_message(
 
 
 def _summary(content: Content) -> str:
+    if content.kind == "empty":  # the store keeps no quote from the time a chat was ignored
+        return "[A message that is only on Bale]"
     text = " ".join(content.text.split())
     if len(text) > 120:
         text = text[:120] + "…"

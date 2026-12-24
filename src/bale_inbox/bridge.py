@@ -434,7 +434,7 @@ class Bridge:
 
     async def _panel(self, conversation_id: int) -> float | None:
         """Give a chat its topic and keep the message with the buttons up to date."""
-        created = None
+        created = False
         while True:
             conversation = self.store.conversation(conversation_id)
             if not conversation or conversation.state == "quiet":
@@ -449,12 +449,12 @@ class Bridge:
                 if conversation.topic_id is None:
                     if conversation.state in ("ignored", "excluded"):
                         return None  # never bring back a topic the owner deleted
-                    created = await self.telegram.create_topic(render.topic_name(conversation))
-                    self.store.set_topic(conversation_id, created)
+                    topic = await self.telegram.create_topic(render.topic_name(conversation))
+                    self.store.set_topic(conversation_id, topic)
+                    created = True
                     continue
                 if conversation.panel_shown == conversation.panel_rev:
-                    if created:
-                        self.deliveries.kick(conversation_id)
+                    self.deliveries.kick(conversation_id)  # messages may wait for the topic
                     return None
                 await self._show_panel(conversation)
             except NotConnected:
@@ -543,7 +543,8 @@ class Bridge:
         def allowed() -> bool:
             current = self.store.conversation(conversation.id)
             return bool(
-                current
+                self._current
+                and current
                 and current.state == "enabled"
                 and current.epoch == conversation.epoch
                 and current.topic_id == topic
@@ -710,6 +711,8 @@ class Bridge:
                 return
         else:
             content = text_content(item.text)
+        if not self._current:  # the owner may have decided otherwise during the upload
+            raise _Later
         started = self.store.begin_send(item)
         if started == "off":
             self._give_up(item)
@@ -758,6 +761,9 @@ class Bridge:
         except (NoAnswer, Refused) as error:
             if isinstance(error, Refused) and error.final:  # history will never answer
                 self.store.fail(item.id, unsure)
+                return True
+            if not self.store.wanted(item):  # do not hold up what the owner wrote since
+                self._give_up(item)
                 return True
             self._check_later(item, _backoff(item.checks))
         if date is not None:

@@ -198,7 +198,9 @@ class BaleUser:
             page = await self.history(peer, before, limit)
             fresh = [m for m in page if m.id not in found]
             if not fresh:
-                complete = True
+                # A full page of known messages is a dead end, not the start of the chat: they
+                # all share one date, and Bale can only page by date.
+                complete = len(page) < limit
                 break
             found.update((m.id, m) for m in fresh)
             oldest = min(m.date for m in page)
