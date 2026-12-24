@@ -133,7 +133,7 @@ class Telegram:
                 return await self._answer(self._session().post(url, json=params, timeout=limit))
             field, path, name, mime = file
             with path.open("rb") as source:
-                form = aiohttp.FormData()
+                form = aiohttp.FormData(quote_fields=False)  # or a Persian name arrives as %D9
                 for key, value in params.items():
                     form.add_field(key, value if isinstance(value, str) else json.dumps(value))
                 form.add_field(field, source, filename=name, content_type=mime)

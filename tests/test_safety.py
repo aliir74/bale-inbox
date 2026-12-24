@@ -164,6 +164,32 @@ async def test_buttons_work_only_on_their_own_message(world):
     assert {c.state for c in world.store.conversations("pending", "enabled")} == {"pending"}
 
 
+async def test_message_buttons_work_only_on_their_own_note(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.bale.refuse = (7, "PermissionDenied")
+    world.telegram.send(topic, "again")
+    note = (await eventually(world.telegram.notes))[0]
+    await eventually(lambda: world.store.outgoing_by_telegram(note.reply_to).note_id == note.id)
+    world.bale.refuse = None
+    retry = note.buttons[0][0]["callback_data"]
+    world.telegram.press_data(world.telegram.panel("Sara").id, topic, retry)
+    await eventually(lambda: "This button is out of date." in world.telegram.answers)
+    await world.quiet()
+    assert world.bale.sends == []
+
+
+async def test_a_message_telegram_puts_elsewhere_is_taken_back(world):
+    """Telegram could file a message under General when its topic is gone."""
+    await world.start()
+    world.telegram.delete_topic(await world.sync(SARA, "Sara"))
+    world.telegram.misfile = 1
+    await world.bale.write(SARA, SARA.id, "for Sara's topic only")
+    await eventually(lambda: "for Sara's topic only" in world.telegram.chat("Sara"))
+    assert world.telegram.misfile == 0
+    assert all(m.topic in world.telegram.topics for m in world.telegram.shown.values())
+
+
 async def test_an_expired_button_is_replaced(world):
     await world.start()
     await world.bale.write(SARA, SARA.id, "hello")

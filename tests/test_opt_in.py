@@ -128,12 +128,12 @@ async def test_choice_by_command_and_from_the_list(world):
 async def test_opting_out_while_history_loads_stores_nothing(world):
     await world.start()
     await world.sync(SARA, "Sara")
-    world.bale.history_gate = asyncio.Event()
+    world.bale.gates["LoadHistory"] = asyncio.Event()
     await world.bale.write(SARA, SARA.id, SECRET)
     await eventually(lambda: world.bale.requests[-1] == "LoadHistory")
     world.telegram.press(world.telegram.panel("Sara"), "Stop")
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Ignored"))
-    world.bale.history_gate.set()
+    world.bale.gates["LoadHistory"].set()
     await world.quiet()
     assert SECRET not in world.telegram.everything()
     assert SECRET.encode() not in on_disk(world)
@@ -146,7 +146,9 @@ async def test_no_text_is_left_on_disk_after_delivery(world):
     world.telegram.send(topic, "reply " + SECRET)
     await eventually(lambda: SECRET in world.telegram.chat("Sara"))
     await eventually(lambda: "reply " + SECRET in world.bale.texts(SARA))
-    await eventually(lambda: world.store.counts()["to_bale"] == 0)
+    await eventually(
+        lambda: world.store.counts()["to_bale"] + world.store.counts()["to_telegram"] == 0
+    )
     assert SECRET.encode() not in on_disk(world)
 
 

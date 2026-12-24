@@ -60,7 +60,7 @@ CREATE TABLE messages (
     payload TEXT,                         -- cleared on delivery
     attempts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (conversation_id, bale_id)
-) WITHOUT ROWID;
+);
 CREATE INDEX messages_queue ON messages (conversation_id, date) WHERE state = 'queued';
 
 CREATE TABLE links (
@@ -204,6 +204,7 @@ class Store:
             "synchronous = FULL",  # a lost "sending" mark could cause a second send
             "foreign_keys = ON",
             "secure_delete = ON",
+            "temp_store = MEMORY",
         ):
             self._db.execute(f"PRAGMA {pragma}")
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
@@ -213,9 +214,20 @@ class Store:
             )
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Database version {version} is not supported")
+        self._tidied = -1
 
     def close(self) -> None:
         self._db.close()
+
+    def tidy(self) -> None:
+        """Rewrite the file if anything changed.
+
+        secure_delete alone is not enough: SQLite can leave a copy of cleared text in the
+        unused part of a page when it moves rows between pages.
+        """
+        if self._db.total_changes != self._tidied:
+            self._db.execute("VACUUM")
+            self._tidied = self._db.total_changes
 
     @contextmanager
     def transaction(self) -> Iterator[None]:

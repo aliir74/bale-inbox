@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from conftest import eventually
 from fake_bale import ME, OMID, SARA
@@ -74,9 +76,12 @@ async def test_push_before_the_sweep_does_not_hide_earlier_messages(world):
     await world.start()
     await world.stop()
     await world.bale.write(SARA, SARA.id, "during the outage")
+    sweep = world.bale.gates["LoadDialogs"] = asyncio.Event()
     await world.start(wait=False)
     await eventually(lambda: world.user.online)
     await world.bale.write(SARA, SARA.id, "right after")
+    await eventually(lambda: world.store.by_peer(SARA))
+    sweep.set()
     await eventually(lambda: world.telegram.panel("Sara"))
     world.telegram.press(world.telegram.panel("Sara"), "Sync")
     await eventually(lambda: world.telegram.chat("Sara") == ["during the outage", "right after"])

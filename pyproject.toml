@@ -33,7 +33,7 @@ asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["ignore:`json_encoders` is deprecated"]
 testpaths = ["tests"]
 pythonpath = ["tests"]
-addopts = "-q --tb=short -n 4"
+addopts = "-q --tb=short -n auto"
 
 [tool.ruff]
 target-version = "py312"

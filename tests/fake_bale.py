@@ -5,6 +5,7 @@ All people, ids and messages are invented.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from dataclasses import dataclass, field
@@ -72,7 +73,7 @@ class FakeBale:
     lose_answers: int = 0  # store the message, then drop the connection without an answer
     lose_requests: int = 0  # drop the connection before the message is stored
     refuse: tuple[int, str] | None = None
-    history_gate: object = None  # an asyncio.Event that history requests wait for
+    gates: dict[str, asyncio.Event] = field(default_factory=dict)  # requests that must wait
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -185,6 +186,8 @@ class FakeBale:
     async def _call(self, call: Message, socket) -> dict | None:
         method, body = call.text(2), call.sub(3) or Message(b"")
         self.requests.append(method)
+        if gate := self.gates.get(method):
+            await gate.wait()
         return await getattr(self, f"_{method}")(body, socket)
 
     async def _LoadDialogs(self, body: Message, _) -> dict:
@@ -201,8 +204,6 @@ class FakeBale:
         return {2: {3: [row for _, row in rows[:limit]]}}
 
     async def _LoadHistory(self, body: Message, _) -> dict:
-        if self.history_gate:
-            await self.history_gate.wait()
         peer = Peer(body.sub(1).int(1), body.sub(1).int(2))
         before, limit = body.int(2), body.int(5)
         found = [m for m in self.chats.get(peer, []) if before < 0 or m.date < before][-limit:]

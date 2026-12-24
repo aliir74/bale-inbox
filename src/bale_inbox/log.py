@@ -35,5 +35,9 @@ def configure(level: str) -> None:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(SafeFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(level=level.upper(), handlers=[handler], force=True)
-    for noisy in ("aiohttp", "aiobale", "asyncio"):
+    for noisy in ("aiohttp", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    # aiobale logs as "client" through a handler of its own, which would skip SafeFormatter.
+    aiobale = logging.getLogger("client")
+    aiobale.handlers.clear()
+    aiobale.setLevel(logging.CRITICAL)

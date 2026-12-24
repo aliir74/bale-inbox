@@ -30,3 +30,5 @@ dist/
 build/
 *.egg-info/
 .DS_Store
+config.env
+.bale-inbox/

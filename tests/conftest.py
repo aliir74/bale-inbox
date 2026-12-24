@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestServer
 from fake_bale import FakeBale, token
 from fake_telegram import OWNER, TOKEN, FakeTelegram
 
+from bale_inbox import bridge
 from bale_inbox.bale.client import BaleUser
 from bale_inbox.bridge import Bridge
 from bale_inbox.store import Store
@@ -57,7 +58,7 @@ class World:
         self.user = BaleUser(
             token=token(),
             ws_url=self.bale.url.replace("http", "ws") + "/ws/",
-            request_timeout=2,
+            request_timeout=1,
             ping_interval=0.2,
             ping_timeout=1,
             max_backoff=0.1,
@@ -104,7 +105,8 @@ class World:
 
 
 @pytest.fixture
-async def world(tmp_path):
+async def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge, "PAUSE", 0.2)
     world = World(tmp_path)
     await world.open()
     try:

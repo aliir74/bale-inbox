@@ -11,9 +11,11 @@ import signal
 import sys
 from pathlib import Path
 
+import aiohttp
 from aiobale import Client
 from aiobale.client.auth_cli import PhoneLoginCLI
 from aiobale.enums import AuthErrors
+from aiobale.exceptions import AiobaleError
 
 from . import config as settings
 from . import log
@@ -38,7 +40,10 @@ async def _login(home: Path) -> None:
     session = home / "session.bale"
     if session.exists():
         raise ConfigError(f"{session} exists already. Delete it first to log in again.")
-    phone = PhoneLoginCLI.normalize_phone_number(input("Phone number of your Bale account: "))
+    try:
+        phone = PhoneLoginCLI.normalize_phone_number(input("Phone number of your Bale account: "))
+    except ValueError:
+        raise ConfigError("That is not a phone number.") from None
     client = Client(session_file=session)
     try:
         started = await client.start_phone_auth(phone)
@@ -51,6 +56,8 @@ async def _login(home: Path) -> None:
             result = await client.validate_password(password, started.transaction_hash)
         if isinstance(result, AuthErrors):
             raise ConfigError(f"Login failed: {result.name}")
+    except (AiobaleError, aiohttp.ClientError, OSError, TimeoutError) as error:
+        raise ConfigError(f"Could not log in to Bale ({type(error).__name__}).") from None
     finally:
         await client.session.close()
     session.chmod(0o600)

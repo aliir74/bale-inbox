@@ -37,7 +37,9 @@ class FakeTelegram:
     files: dict[str, bytes] = field(default_factory=dict)
     topics_enabled: bool = True
     down: bool = False
+    settings: dict = field(default_factory=dict)
     flood: int = 0
+    misfile: int = 0  # accept this many messages for a missing topic, but file them elsewhere
     refuse_kinds: set[str] = field(default_factory=set)
     calls: list[str] = field(default_factory=list)
     next_id: int = 100
@@ -194,6 +196,12 @@ class FakeTelegram:
                 reaction = params["reaction"]
                 self.reactions[params["message_id"]] = reaction[0]["emoji"] if reaction else None
                 return True
+            case "setMySettings":
+                self.settings = params
+                self.topics_enabled = params["has_topics_enabled"]
+                return True
+            case "setMyCommands" | "sendChatAction":
+                return True
             case "answerCallbackQuery":
                 self.answers.append(params["text"])
                 return True
@@ -209,7 +217,10 @@ class FakeTelegram:
                 return {"message_id": shown.id}
         assert method.startswith("send"), method
         topic = params.get("message_thread_id")
-        if topic is not None and topic not in self.topics:
+        if self.misfile and topic is not None:
+            self.misfile -= 1
+            topic = 1
+        elif topic is not None and topic not in self.topics:
             raise ValueError("message thread not found")
         kind = method.removeprefix("send").lower().replace("message", "text")
         if kind in self.refuse_kinds:

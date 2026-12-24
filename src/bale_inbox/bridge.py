@@ -36,6 +36,7 @@ from .telegram import (
 log = logging.getLogger(__name__)
 
 MAX_TRIES = 8
+PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
 CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
 
 
@@ -90,6 +91,7 @@ class Bridge:
         for leftover in self._media_dir.iterdir():
             leftover.unlink()
         self.store.recover()
+        self.store.tidy()
         self.store.baseline()
         self.bale.on_hint = self._hint
         self.bale.on_online = self._resume
@@ -265,6 +267,7 @@ class Bridge:
     async def _sweep_timer(self) -> None:
         while True:
             await asyncio.sleep(self._sweep_seconds)
+            self.store.tidy()
             self.sweeps.kick(0)
 
     async def _sweep(self, _: int) -> float | None:
@@ -342,7 +345,7 @@ class Bridge:
         except NotConnected:
             return None
         except NoAnswer:
-            return 5
+            return PAUSE
         self.store.ingest(conversation, messages, self.bale.me)
         if truncated and conversation.topic_id:
             text = f"Only the newest {self._catch_up} messages are copied. Older ones stay on Bale."
@@ -399,7 +402,7 @@ class Bridge:
                 assert conversation.topic_id
                 self.store.forget_topic(conversation_id, conversation.topic_id)
             except TelegramUnavailable:
-                return 5
+                return PAUSE
 
     async def _show_panel(self, conversation: Conversation) -> None:
         assert conversation.topic_id
@@ -447,7 +450,7 @@ class Bridge:
                 self.panels.kick(conversation_id)
                 return None
             except TelegramUnavailable:
-                return 5
+                return PAUSE
             except TelegramError as error:
                 # 401 and 403 mean a revoked token or a blocked bot. Keep the queue.
                 log.warning("Telegram refused a message (%d)", error.code)
@@ -688,7 +691,7 @@ class Bridge:
             try:
                 await self._show_status(item)
             except TelegramUnavailable:
-                return 5
+                return PAUSE
             except TelegramError as error:
                 log.warning("Could not show a message status (%d)", error.code)
             self.store.set_shown(outbox_id, item.show)
@@ -736,7 +739,7 @@ class Bridge:
         return None
 
 
-_UNSAFE = re.compile(r"[\x00-\x1f/\\:]+")
+_UNSAFE = re.compile(r'[\x00-\x1f/\\:"]+')
 _EXTENSIONS = {"photo": "jpg", "video": "mp4", "gif": "mp4", "voice": "ogg", "audio": "mp3"}
 
 
