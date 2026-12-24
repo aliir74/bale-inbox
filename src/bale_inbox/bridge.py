@@ -92,6 +92,7 @@ class Bridge:
         # delivered, because the next update could be an Ignore or a Cancel.
         self._current = False
         self._check_now = asyncio.Event()
+        self._no_topics_until = 0.0  # set when Telegram does not use the topics it creates
         self._tasks: set[asyncio.Task[None]] = set()
         self._told_rejected = False
 
@@ -449,6 +450,8 @@ class Bridge:
                 if conversation.topic_id is None:
                     if conversation.state in ("ignored", "excluded"):
                         return None  # never bring back a topic the owner deleted
+                    if (wait := self._no_topics_until - time.monotonic()) > 0:
+                        return wait
                     topic = await self.telegram.create_topic(render.topic_name(conversation))
                     self.store.set_topic(conversation_id, topic)
                     created = True
@@ -465,7 +468,7 @@ class Bridge:
                 if created:
                     # Do not fill the chat with topics that Telegram does not use.
                     log.error("Telegram does not keep messages in a new topic")
-                    return 1800
+                    self._no_topics_until = time.monotonic() + 1800
             except TelegramUnavailable:
                 return PAUSE
 

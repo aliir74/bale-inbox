@@ -517,14 +517,12 @@ async def test_read_mark_stops_before_an_unseen_message(world):
     await world.start()
     topic = await world.sync(SARA, "Sara")
     first = world.bale.chats[SARA][0]
-    world.telegram.down = True
+    world._api._pacer.block(60)  # nothing new is shown from here on
     await world.bale.write(SARA, SARA.id, "unseen")
     await eventually(lambda: world.store.counts()["to_telegram"] == 1)
     chat = world.store.by_topic(topic)
     outbox_id = world.store.enqueue(chat, 9999, 6 * 10**15, "newer", None, None, "seen")
     world.bridge.sends.kick(chat.id)
-    world.telegram.down = False
-    world._api._pacer.block(1)
     await eventually(lambda: world.store.outgoing(outbox_id).state == "sent")
     assert world.store.want_read(chat.id)
     assert world.store.conversation(chat.id).read_wanted == first.date
@@ -561,6 +559,11 @@ async def test_topics_are_not_created_in_a_loop(world):
     world.telegram.unfiled = 1000
     await world.bale.write(SARA, SARA.id, "hello")
     await eventually(lambda: world.telegram.unfiled < 1000)
+    await world.bale.write(OMID, OMID.id, "hello")
+    for _ in range(2):  # a reconnect starts all waiting work again
+        world.bridge._current = False
+        await world.bale.disconnect()
+        await eventually(lambda: world.bridge._current and world.user.online)
     await world.quiet(0.8)
     assert len(world.telegram.topics) == 1
 
