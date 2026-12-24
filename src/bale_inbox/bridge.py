@@ -1,0 +1,889 @@
+"""Moves messages between Bale and Telegram.
+
+Pushes from Bale only say that a chat changed. Content always comes from history, read from a
+stored position. Live messages, a reconnect after an outage, the first catch-up after Sync and
+the owner's own messages from another device therefore all take the same path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any, NoReturn
+
+from . import render
+from .bale.client import BaleUser, TooLong, media_content, text_content
+from .bale.models import GROUP, USER, Dialog, Hint, Media, Peer, PeerInfo
+from .bale.session import NoAnswer, NotConnected, Refused
+from .intake import Action, Intake
+from .lanes import Lanes, backoff
+from .log import describe
+from .store import Conversation, Outgoing, Queued, Store, now_ms
+from .telegram import (
+    PHOTO_LIMIT,
+    UPLOAD_LIMIT,
+    Allowed,
+    Telegram,
+    TelegramError,
+    TelegramUnavailable,
+    TopicGone,
+    Withdrawn,
+)
+
+log = logging.getLogger(__name__)
+
+MAX_TRIES = 8
+OVERLAP = 2 * 60_000  # read this far back again, for messages that history shows late
+SETTLE = 30.0  # seconds before "not in history" proves that a message did not arrive
+PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
+CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
+
+
+class _Later(Exception):
+    """Stop this lane for now. `delay` is None if an event will start it again."""
+
+    def __init__(self, delay: float | None = None) -> None:
+        self.delay = delay
+
+
+def _backoff(tries: int) -> float:
+    return backoff(tries + 1, 300.0)
+
+
+class Bridge:
+    def __init__(
+        self,
+        store: Store,
+        bale: BaleUser,
+        telegram: Telegram,
+        media_dir: Path,
+        *,
+        catch_up: int = 500,
+        sweep_seconds: float = 300,
+        excluded_users: frozenset[int] = frozenset(),
+        status_delay: float = 0.7,
+        poll_wait: int = 50,
+    ) -> None:
+        self.store, self.bale, self.telegram = store, bale, telegram
+        self.intake = Intake(store, telegram.owner)
+        self._media_dir = media_dir
+        self._catch_up, self._sweep_seconds = catch_up, sweep_seconds
+        self._excluded_users = excluded_users
+        self._status_delay, self._poll_wait = status_delay, poll_wait
+        self.panels = Lanes("panel", self._panel, max_backoff=1800)
+        self.syncs = Lanes("sync", self._sync, parallel=4)
+        self.deliveries = Lanes("deliver", self._deliver)
+        self.sends = Lanes("send", self._send)
+        self.reads = Lanes("read", self._read)
+        self.statuses = Lanes("status", self._status, parallel=4)
+        self.sweeps = Lanes("sweep", self._sweep, parallel=1)
+        self._lanes = (
+            self.panels, self.syncs, self.deliveries, self.sends,
+            self.reads, self.statuses, self.sweeps,
+        )  # fmt: skip
+        # Announced messages that history did not show yet: {chat: {id: (date, tries)}}
+        self._expected: dict[int, dict[int, tuple[int, int]]] = {}
+        # Everything the owner did in Telegram so far was read. Until then nothing is sent or
+        # delivered, because the next update could be an Ignore or a Cancel.
+        self._current = False
+        self._check_now = asyncio.Event()
+        self._no_topics_until = 0.0  # set when Telegram does not use the topics it creates
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._told_rejected = False
+
+    async def run(self) -> None:
+        self._media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for pattern in ("in-*", "out-*"):  # only this bridge's own unfinished transfers
+            for leftover in self._media_dir.glob(pattern):
+                leftover.unlink()
+        self.store.recover()
+        self.store.tidy()
+        self.store.baseline()
+        for conversation in self.store.conversations("new", "pending", "enabled", "ignored"):
+            if conversation.peer_type == USER and conversation.peer_id in self._excluded_users:
+                self.store.exclude(conversation.id)
+        self.bale.on_hint = self._hint
+        self.bale.on_online = self._online
+        self.bale.on_rejected = self._rejected
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(self.bale.run())
+                group.create_task(self._poll())
+                group.create_task(self._sweep_timer())
+        finally:
+            for lanes in self._lanes:
+                await lanes.close()
+            for task in self._tasks:
+                task.cancel()
+
+    def _online(self) -> None:
+        """Bale is back. First read what the owner did in Telegram meanwhile, then resume."""
+        self._told_rejected = False
+        self._current = False
+        self._check_now.set()
+        self.sweeps.kick(0)
+
+    def _resume(self) -> None:
+        """Start every lane that has work."""
+        for conversation in self.store.conversations(
+            "new", "pending", "enabled", "ignored", "excluded"
+        ):
+            if conversation.state == "new" or conversation.panel_shown != conversation.panel_rev:
+                self.panels.kick(conversation.id)
+            if conversation.dirty:
+                self.syncs.kick(conversation.id)
+            if conversation.read_wanted:
+                self.reads.kick(conversation.id)
+        for conversation_id in self.store.conversations_to_deliver():
+            self.deliveries.kick(conversation_id)
+        for conversation_id in self.store.conversations_to_send():
+            self.sends.kick(conversation_id)
+        self._show_statuses()
+
+    def _show_statuses(self) -> None:
+        for outbox_id in self.store.statuses_to_show():
+            self.statuses.kick(outbox_id)
+
+    def _rejected(self) -> None:
+        if not self._told_rejected:
+            self._told_rejected = True
+            text = "Bale refused the saved login. Run bale-inbox login on the Mac, then restart."
+            self._spawn(self._say(text, None, None))
+
+    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
+        async def guarded() -> None:
+            try:
+                await work
+            except TelegramError as error:
+                log.warning("A Telegram notice was not delivered (%d)", error.code)
+            except Exception as error:
+                log.error("Background task failed: %s", describe(error))
+
+        task = asyncio.create_task(guarded())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ---- Telegram updates ----
+
+    async def _poll(self) -> None:
+        failures = 0
+        while True:
+            try:
+                updates = await self._updates()
+                failures = 0
+            except TelegramError as error:
+                if error.code in (401, 404):
+                    raise  # a wrong token never starts working
+                self._current = False
+                failures += 1
+                log.warning("Telegram polling failed (%d)", error.code)
+                await asyncio.sleep(backoff(failures, 60))
+                continue
+            if updates is None:
+                continue
+            for update in updates:
+                for action in self.intake.handle(update, self.bale.online):
+                    self._act(action)
+            if not updates and not self._current and not self._check_now.is_set():
+                self._current = True
+                self._resume()
+
+    async def _updates(self) -> list[dict[str, Any]] | None:
+        """Wait for updates. None if Bale came back meanwhile and the wait has to start over."""
+        self._check_now.clear()
+        offset = self.store.get("offset")
+        request = asyncio.create_task(
+            self.telegram.updates(
+                int(offset) if offset else None, self._poll_wait if self._current else 0
+            )
+        )
+        interrupt = asyncio.create_task(self._check_now.wait())
+        try:
+            await asyncio.wait({request, interrupt}, return_when=asyncio.FIRST_COMPLETED)
+            return await request if request.done() else None
+        finally:
+            for task in (request, interrupt):
+                task.cancel()
+            await asyncio.gather(request, interrupt, return_exceptions=True)
+
+    def _act(self, action: Action) -> None:
+        kind, args = action
+        if kind == "send":
+            self.sends.kick(args[0])
+        elif kind == "status":
+            # A short pause, so a message sent at once shows only its final mark.
+            self.statuses.kick(args[0], self._status_delay if args[1] else 0)
+        elif kind == "statuses":
+            self._show_statuses()
+        elif kind == "panel":
+            self.panels.kick(args[0])
+        elif kind == "sync":
+            self.syncs.kick(args[0])
+        elif kind == "read":
+            self.reads.kick(args[0])
+        elif kind == "answer":
+            self._spawn(self.telegram.answer(*args))
+        elif kind == "say":
+            self._spawn(self._say(*args))
+        elif kind == "chats":
+            self._spawn(self._send_chats(args[0]))
+        elif kind == "refresh_chats":
+            self._spawn(self._refresh_chats())
+        elif kind == "report":
+            self._spawn(self._say(self._report(), args[0], None))
+
+    async def _say(self, text: str, topic: int | None, reply_to: int | None) -> None:
+        await self.telegram.send_text(text, topic, reply_to=reply_to, silent=True)
+
+    def _report(self) -> str:
+        counts = self.store.counts()
+        lines = [
+            "Bale: connected" if self.bale.online else "Bale: not reachable, retrying",
+            f"Synced chats: {counts.get('enabled', 0)}",
+            f"Waiting for your choice: {counts.get('pending', 0) + counts.get('new', 0)}",
+            f"Ignored: {counts.get('ignored', 0)}",
+            f"Never offered (bots, services, channels): {counts.get('excluded', 0)}",
+            f"Messages on the way to Bale: {counts['to_bale']}",
+            f"Messages on the way here: {counts['to_telegram']}",
+            f"Failed sends: {counts['failed']}",
+        ]
+        return "\n".join(lines)
+
+    def _chats(self) -> tuple[str, render.Buttons]:
+        chats = self.store.conversations("pending", "enabled", "ignored")
+        if not chats:
+            return "No chats yet. A topic appears when someone writes to you on Bale.", []
+        shown = chats[:40]
+        lines, buttons = [], []
+        for chat in shown:
+            name = render.topic_name(chat)
+            mark = {"enabled": "✅", "ignored": "🔕", "pending": "❔"}[chat.state]
+            lines.append(f"{mark} {name[:60]}")
+            verb = "ignore" if chat.state == "enabled" else "sync"
+            label = ("Stop: " if verb == "ignore" else "Sync: ") + name[:40]
+            buttons.append([render.button(label, f"c:{chat.id}:{chat.nonce}:{verb}")])
+        if len(chats) > len(shown):
+            lines.append(f"and {len(chats) - len(shown)} more, each in its own topic")
+        return "✅ synced   🔕 ignored   ❔ waiting for you\n\n" + "\n".join(lines), buttons
+
+    async def _send_chats(self, topic: int | None) -> None:
+        text, buttons = self._chats()
+        self.store.set("list_id", await self.telegram.send_text(text, topic, buttons=buttons))
+
+    async def _refresh_chats(self) -> None:
+        if list_id := self.store.get("list_id"):
+            text, buttons = self._chats()
+            if not await self.telegram.edit_text(int(list_id), text, buttons=buttons):
+                await self._send_chats(None)
+
+    # ---- finding chats and messages ----
+
+    def _hint(self, hint: Hint) -> None:
+        if hint.peer == (USER, self.bale.me) or hint.peer.type not in (USER, GROUP):
+            return
+        conversation = self.store.by_peer(hint.peer)
+        if conversation is None or conversation.state == "quiet":
+            baseline = self.store.baseline()
+            incoming = hint.sender_id not in (None, self.bale.me) and not hint.service
+            if incoming and hint.date > baseline:
+                # Start from the baseline, not from this message: a chat with no record yet
+                # may have earlier unseen messages from an outage.
+                found = self.store.discover(hint.peer, baseline + 1, incoming=True)
+                self.store.hear(found.id, hint.date)
+                self.panels.kick(found.id)
+            return
+        self.store.hear(conversation.id, hint.date)
+        if conversation.state == "new":
+            self.panels.kick(conversation.id)
+        elif conversation.state == "enabled":
+            self._look_for(conversation, hint.message_id, hint.date)
+
+    def _look_for(self, conversation: Conversation, message_id: int, date: int) -> None:
+        """Bale says that an enabled chat has this message. Read it, unless it is known."""
+        if self.store.knows(conversation.id, message_id):
+            return
+        expected = self._expected.setdefault(conversation.id, {})
+        expected.setdefault(message_id, (date or conversation.since, 0))
+        self.store.mark_dirty(conversation.id)
+        self.syncs.kick(conversation.id)
+
+    async def _sweep_timer(self) -> None:
+        while True:
+            await asyncio.sleep(self._sweep_seconds)
+            self.store.tidy()
+            self.sweeps.kick(0)
+
+    async def _sweep(self, _: int) -> float | None:
+        """Compare the chat list with what is stored, to catch anything no push announced."""
+        if not self.bale.online:
+            return None
+        baseline = self.store.baseline()
+        through = max(int(self.store.get("swept") or 0), baseline)
+        newest, before, seen, failed = through, -1, set(), False
+        try:
+            for _page in range(20):
+                page = await self.bale.dialogs(before)
+                fresh = [d for d in page if d.peer not in seen]
+                if not fresh:
+                    break
+                for dialog in fresh:
+                    seen.add(dialog.peer)
+                    newest = max(newest, dialog.date)
+                    try:
+                        await self._consider(dialog, baseline)
+                    except Refused as error:  # one closed chat must not hide the others
+                        failed |= not error.final
+                    except NoAnswer:
+                        failed = True
+                # Pinned chats come first whatever their date, so look at the last one only.
+                if fresh[-1].sort_date <= through:
+                    break
+                before = fresh[-1].sort_date + 1  # chats can share a date across a page border
+        except NotConnected:
+            return None
+        except (NoAnswer, Refused):
+            failed = True
+        if failed:
+            return 30
+        self.store.set("swept", newest)
+        return None
+
+    async def _consider(self, dialog: Dialog, baseline: int) -> None:
+        peer = dialog.peer
+        if peer == (USER, self.bale.me) or peer.type not in (USER, GROUP):
+            return
+        conversation = self.store.by_peer(peer)
+        if conversation:
+            self.store.hear(conversation.id, dialog.date)
+        if conversation and conversation.state == "enabled":
+            if dialog.date >= conversation.floor:
+                self._look_for(conversation, dialog.message_id, dialog.date)
+            if dialog.date > conversation.since:
+                # The newest message can be a known one that the bridge sent itself. It says
+                # nothing about what came in before it.
+                self.store.mark_dirty(conversation.id)
+                self.syncs.kick(conversation.id)
+            return
+        if conversation and conversation.state != "quiet":
+            if conversation.state == "new":
+                self.panels.kick(conversation.id)
+            return
+        start = conversation.since if conversation else baseline + 1
+        if dialog.date < start or (conversation and dialog.date == start):
+            return
+        incoming = dialog.sender_id != self.bale.me and not dialog.service
+        if not incoming:
+            # The newest message is the owner's own. Someone may have written before it.
+            messages, _ = await self.bale.messages_since(peer, start, 200)
+            incoming = any(
+                m.sender_id != self.bale.me and m.content.kind != "service" for m in messages
+            )
+        found = self.store.discover(peer, start if incoming else dialog.date, incoming=incoming)
+        self.store.hear(found.id, dialog.date)
+        if incoming:
+            self.panels.kick(found.id)
+
+    async def _sync(self, conversation_id: int) -> float | None:
+        """Read new history of an enabled chat into the delivery queue."""
+        conversation = self.store.conversation(conversation_id)
+        if not conversation or conversation.state != "enabled":
+            self._expected.pop(conversation_id, None)
+            return None
+        if not conversation.dirty or not self.bale.online:
+            return None
+        announced = [date for date, _ in self._expected.get(conversation_id, {}).values()]
+        start = max(conversation.floor, min([conversation.since, *announced]) - OVERLAP)
+        try:
+            messages, truncated = await self.bale.messages_since(
+                conversation.peer, start, self._catch_up
+            )
+        except NotConnected:
+            return None
+        except NoAnswer:
+            return PAUSE
+        stored = self.store.ingest(conversation, messages, self.bale.me, truncated=truncated)
+        if truncated and stored and conversation.topic_id:
+            text = f"Only the newest {self._catch_up} messages are copied. Older ones stay on Bale."
+            self._spawn(self._say(text, conversation.topic_id, None))
+        self.deliveries.kick(conversation_id)
+        self._show_statuses()  # history may have confirmed a send
+        delay = self._missing(conversation_id)
+        current = self.store.conversation(conversation_id)
+        if delay is None and current and current.dirty:
+            return 0.05  # the decision changed while history was loading, so read it again
+        return delay
+
+    def _missing(self, conversation_id: int) -> float | None:
+        """Look again if Bale announced a message that its history does not show yet."""
+        waiting = {
+            message_id: (date, tries + 1)
+            for message_id, (date, tries) in self._expected.pop(conversation_id, {}).items()
+            if tries < 4 and not self.store.knows(conversation_id, message_id)
+        }
+        if not waiting:
+            return None
+        self._expected[conversation_id] = waiting
+        self.store.mark_dirty(conversation_id)
+        return float(max(tries for _, tries in waiting.values()))
+
+    # ---- topics and panels ----
+
+    async def _panel(self, conversation_id: int) -> float | None:
+        """Give a chat its topic and keep the message with the buttons up to date."""
+        created = False
+        while True:
+            conversation = self.store.conversation(conversation_id)
+            if not conversation or conversation.state == "quiet":
+                return None
+            try:
+                if conversation.state == "new":
+                    info = await self._classify(conversation.peer)
+                    self.store.classify(conversation_id, info)
+                    if info.excluded:
+                        log.info("Skipped a chat: %s", info.excluded)
+                    continue
+                if conversation.topic_id is None:
+                    if conversation.state in ("ignored", "excluded"):
+                        return None  # never bring back a topic the owner deleted
+                    if (wait := self._no_topics_until - time.monotonic()) > 0:
+                        return wait
+                    topic = await self.telegram.create_topic(render.topic_name(conversation))
+                    self.store.set_topic(conversation_id, topic)
+                    created = True
+                    continue
+                if conversation.panel_shown == conversation.panel_rev:
+                    self.deliveries.kick(conversation_id)  # messages may wait for the topic
+                    return None
+                await self._show_panel(conversation)
+            except NotConnected:
+                return None
+            except TopicGone:
+                assert conversation.topic_id
+                self.store.forget_topic(conversation_id, conversation.topic_id)
+                if created:
+                    # Do not fill the chat with topics that Telegram does not use.
+                    log.error("Telegram does not keep messages in a new topic")
+                    self._no_topics_until = time.monotonic() + 1800
+            except TelegramUnavailable:
+                return PAUSE
+
+    async def _show_panel(self, conversation: Conversation) -> None:
+        assert conversation.topic_id
+        text, buttons = render.panel(conversation)
+        panel_id = conversation.panel_id
+        if panel_id is None or not await self.telegram.edit_text(
+            panel_id, text.text, entities=text.entities, buttons=buttons
+        ):
+            panel_id = await self.telegram.send_text(
+                text.text,
+                conversation.topic_id,
+                entities=text.entities,
+                buttons=buttons,
+                silent=conversation.state != "pending",
+            )
+        self.store.set_panel(
+            conversation.id, conversation.topic_id, panel_id, conversation.panel_rev
+        )
+
+    async def _classify(self, peer: Peer) -> PeerInfo:
+        if peer.type == USER and peer.id in self._excluded_users:
+            return PeerInfo("", 0, "excluded in the configuration")
+        return await self.bale.describe(peer)
+
+    # ---- Bale to Telegram ----
+
+    async def _deliver(self, conversation_id: int) -> float | None:
+        while True:
+            conversation = self.store.conversation(conversation_id)
+            if not conversation or conversation.state != "enabled" or not self._current:
+                return None
+            item = self.store.next_queued(conversation_id)
+            if not item:
+                return None
+            if conversation.topic_id is None:
+                if not self.panels.waiting(conversation_id):
+                    self.panels.kick(conversation_id)
+                return None
+            path = self._media_dir / f"in-{conversation_id}-{item.bale_id}"
+            try:
+                await self._deliver_one(conversation, item, path)
+            except _Later as later:
+                return later.delay
+            except Withdrawn:
+                continue  # the owner decided otherwise while the message waited its turn
+            except TopicGone:
+                self.store.forget_topic(conversation_id, conversation.topic_id)
+                self.panels.kick(conversation_id)
+                return None
+            except TelegramUnavailable:
+                return PAUSE
+            except TelegramError as error:
+                # 401 and 403 mean a revoked token or a blocked bot. Keep the queue.
+                log.warning("Telegram refused a message (%d)", error.code)
+                return 60
+            finally:
+                path.unlink(missing_ok=True)
+
+    async def _deliver_one(self, conversation: Conversation, item: Queued, path: Path) -> None:
+        topic = conversation.topic_id
+        assert topic
+        message = item.message()
+        name = ""
+        if conversation.peer_type == GROUP and message.sender_id != self.bale.me:
+            name = await self._name(message.sender_id)
+        quoted = None
+        if message.quote:
+            quoted = self.store.telegram_id(conversation.id, message.quote.message_id, topic)
+        copy = render.bale_message(conversation, message, self.bale.me, name, quoted is not None)
+        if copy.media and not item.progress and not await self._fetch(item, copy, path):
+            return  # it is stored as text now, so the next round shows it
+
+        def allowed() -> bool:
+            current = self.store.conversation(conversation.id)
+            return bool(
+                self._current
+                and current
+                and current.state == "enabled"
+                and current.epoch == conversation.epoch
+                and current.topic_id == topic
+            )
+
+        try:
+            await self._show_copy(item, copy, path, topic, quoted, allowed)
+        except (TelegramUnavailable, TopicGone):
+            raise
+        except TelegramError as error:
+            if error.code not in (400, 413):
+                raise
+            text = "[Telegram could not show this message. Open Bale to see it.]"
+            shown = await self.telegram.send_text(text, topic, allowed=allowed)
+            self.store.mark_shown(item, topic, shown, item.progress, last=True)
+
+    async def _fetch(self, item: Queued, copy: render.Copy, path: Path) -> bool:
+        """Download the media. If that is impossible, store a line that says so instead."""
+        media = copy.media
+        assert media
+        label = render.NAMES[media.kind]
+        size = media.size
+        reason = f"{label} that Bale did not deliver"
+        if size <= UPLOAD_LIMIT:
+            try:
+                await self.bale.download(media, path)
+                size = path.stat().st_size  # Bale's own number can be missing or wrong
+                if 0 < size <= UPLOAD_LIMIT:
+                    return True
+                reason = f"empty {label}"
+            except NotConnected:
+                raise _Later from None
+            except (NoAnswer, Refused) as error:
+                if not self.bale.online:
+                    raise _Later from None
+                tries = self.store.count_attempt(item)
+                final = isinstance(error, Refused) and error.final
+                if not final and tries < 5:
+                    raise _Later(_backoff(tries)) from None
+        if size > UPLOAD_LIMIT:
+            reason = f"{label}, {size // 1_000_000} MB. Too large for Telegram"
+        line = f"[{reason[0].upper()}{reason[1:]}. Open Bale to see it.]"
+        self.store.drop_media(item, f"{line}\n{copy.body}".strip())
+        return False
+
+    async def _show_copy(
+        self,
+        item: Queued,
+        copy: render.Copy,
+        path: Path,
+        topic: int,
+        quoted: int | None,
+        allowed: Allowed,
+    ) -> None:
+        """Send one message, as several if it is too long.
+
+        Each part is recorded as soon as Telegram has it, so a failure halfway repeats nothing.
+        `progress` counts the media as 1 and then the characters of the text.
+        """
+        done, media = item.progress, copy.media
+        if media and not done:
+            fits = render.caption_fits(copy)
+            caption = render.Rich(copy.head.text, copy.head.entities).add(copy.body)
+            shown = await self._show_media(
+                media, path, topic, caption if fits else render.Rich(), quoted, copy.silent, allowed
+            )
+            done = 1
+            self.store.mark_shown(item, topic, shown, done, last=fits)
+            if fits:
+                return
+        start = done - 1 if media else done
+        head = render.Rich() if start else copy.head
+        parts = render.text_parts(head, copy.body[start:])
+        for number, (part, reached) in enumerate(parts, 1):
+            shown = await self.telegram.send_text(
+                part.text,
+                topic,
+                entities=part.entities,
+                reply_to=None if done else quoted,
+                silent=copy.silent,
+                allowed=allowed,
+            )
+            done = start + reached + (1 if media else 0)
+            self.store.mark_shown(item, topic, shown, done, last=number == len(parts))
+
+    async def _show_media(
+        self,
+        media: Media,
+        path: Path,
+        topic: int,
+        caption: render.Rich,
+        quoted: int | None,
+        silent: bool,
+        allowed: Allowed,
+    ) -> int:
+        name, mime = _file_name(media), media.mime or "application/octet-stream"
+
+        async def attempt(kind: str) -> int:
+            return await self.telegram.send_media(
+                kind, path, name, mime, topic, caption=caption.text, entities=caption.entities,
+                reply_to=quoted, silent=silent, allowed=allowed,
+            )  # fmt: skip
+
+        kind = media.kind
+        if kind == "photo" and path.stat().st_size > PHOTO_LIMIT:
+            kind = "file"
+        try:
+            return await attempt(kind)
+        except (TelegramUnavailable, TopicGone):
+            raise
+        except TelegramError as error:
+            if error.code != 400 or kind == "file":
+                raise
+            return await attempt("file")  # for example an unusual photo shape
+
+    async def _name(self, user_id: int) -> str:
+        if name := self.store.name(user_id):
+            return name
+        try:
+            self.store.save_names(await self.bale.user_names([user_id]))
+        except (NoAnswer, NotConnected, Refused):
+            pass
+        return self.store.name(user_id, max_age=float("inf")) or "Unknown member"
+
+    # ---- Telegram to Bale ----
+
+    async def _send(self, conversation_id: int) -> float | None:
+        """Send a chat's messages in the order they were written."""
+        while item := self.store.next_outgoing(conversation_id):
+            if not self._current and self.bale.online:
+                return None  # _resume starts it again
+            if not self.bale.online:
+                for outbox_id in self.store.show_waiting(conversation_id):
+                    self.statuses.kick(outbox_id)
+                return None
+            if (wait := item.not_before - time.time()) > 0:
+                return wait
+            try:
+                await self._send_one(item)
+            except _Later as later:
+                return later.delay
+            finally:
+                self.statuses.kick(item.id, self._status_delay if self.bale.online else 0)
+        return None
+
+    async def _send_one(self, item: Outgoing) -> None:
+        assert item.peer_type is not None and item.peer_id is not None and item.bale_id
+        peer = Peer(item.peer_type, item.peer_id)
+        if item.first_attempt is not None and await self._already_sent(item, peer):
+            return
+        conversation = self.store.conversation(item.conversation_id or 0)
+        if not conversation or not self.store.wanted(item):
+            self._give_up(item)
+            return
+        reply = None
+        if item.reply_to is not None:
+            reply = self.store.bale_reference(conversation.id, item.reply_to)
+            if reply is None:
+                self.store.fail(item.id, "The message you replied to did not reach Bale.")
+                return
+        if item.file:
+            content = await self._media(item, json.loads(item.file), peer, conversation.chat_type)
+            if content is None:
+                return
+        else:
+            content = text_content(item.text)
+        if not self._current:  # the owner may have decided otherwise during the upload
+            raise _Later
+        started = self.store.begin_send(item)
+        if started == "off":
+            self._give_up(item)
+        if started != "go":
+            return
+        try:
+            date = await self.bale.send(peer, conversation.chat_type, item.bale_id, content, reply)
+        except Refused as error:
+            if error.final:
+                self.store.fail(item.id, f"Bale refused it: {error.message[:100] or error.code}")
+                return
+            self._retry_later(item, "uncertain", "checking")
+        except (NoAnswer, NotConnected):
+            self._retry_later(item, "uncertain", "checking")
+        else:
+            self.store.mark_sent(item.id, date, self.bale.me)
+
+    def _give_up(self, item: Outgoing) -> None:
+        """Syncing was turned off after the owner wrote this. It must not go out any more."""
+        if item.first_attempt is None:
+            self.store.drop(item.id, "Syncing was turned off for this chat.")
+        else:
+            text = (
+                "Bale did not confirm this message before syncing was turned off. Check it there."
+            )
+            self.store.drop(item.id, text, unsure=True)
+
+    async def _already_sent(self, item: Outgoing, peer: Peer) -> bool:
+        """Settle an earlier attempt by looking for its id in Bale's history.
+
+        Being there proves it arrived. Being absent proves nothing right after the attempt,
+        because history can lag behind, so that counts only once SETTLE seconds have passed.
+        """
+        assert item.first_attempt is not None and item.bale_id
+        settled_in = SETTLE - (now_ms() - (item.last_attempt or item.first_attempt)) / 1000
+        unsure = "Bale may already have it. Check the chat in Bale before you try again."
+        try:
+            date = await self.bale.find_message(
+                peer, item.bale_id, item.first_attempt - CLOCK_MARGIN
+            )
+        except TooLong:
+            self.store.fail(item.id, unsure)
+            return True
+        except NotConnected:
+            raise _Later from None
+        except (NoAnswer, Refused) as error:
+            if isinstance(error, Refused) and error.final:  # history will never answer
+                self.store.fail(item.id, unsure)
+                return True
+            if not self.store.wanted(item):  # do not hold up what the owner wrote since
+                self._give_up(item)
+                return True
+            self._check_later(item, _backoff(item.checks))
+        if date is not None:
+            self.store.mark_sent(item.id, date, self.bale.me)
+            return True
+        if settled_in > 0:
+            self._check_later(item, settled_in)
+        if item.attempts >= MAX_TRIES:
+            self.store.fail(item.id, "Bale did not accept it after several tries.")
+            return True
+        return False
+
+    def _retry_later(self, item: Outgoing, state: str, show: str) -> NoReturn:
+        delay = _backoff(item.attempts)
+        self.store.postpone(item.id, state, delay, show, check=False)
+        raise _Later(delay)
+
+    def _check_later(self, item: Outgoing, delay: float) -> NoReturn:
+        self.store.postpone(item.id, "uncertain", delay, "checking", check=True)
+        raise _Later(delay)
+
+    async def _media(self, item: Outgoing, file: dict[str, Any], peer: Peer, chat_type: int):
+        """Move a file from Telegram to Bale's storage. None if that failed for good."""
+        media = Media(**json.loads(item.uploaded)) if item.uploaded else None
+        if media is None:
+            path = self._media_dir / f"out-{item.id}"
+            state = "queued" if item.first_attempt is None else "uncertain"
+            try:
+                await self.telegram.download(file["file_id"], path)
+                media = await self.bale.upload(
+                    path, file["name"], file["mime"], peer, chat_type, file["kind"]
+                )
+            except NotConnected:
+                raise _Later from None
+            except (TelegramUnavailable, NoAnswer, Refused) as error:
+                if isinstance(error, Refused) and error.final:
+                    self.store.fail(item.id, f"Bale refused the file: {error.message[:100]}")
+                    return None
+                if item.attempts >= MAX_TRIES:
+                    self.store.fail(item.id, "The file could not be transferred.")
+                    return None
+                self._retry_later(item, state, "waiting")
+            except TelegramError:
+                self.store.fail(item.id, "Telegram did not hand over the file.")
+                return None
+            finally:
+                path.unlink(missing_ok=True)
+            self.store.save_upload(item, media)
+        return media_content(media, item.text, file["width"], file["height"], file["seconds"])
+
+    # ---- status and read marks ----
+
+    async def _status(self, outbox_id: int) -> float | None:
+        """Make the mark on the owner's message match its real state."""
+        while True:
+            item = self.store.outgoing(outbox_id)
+            if not item or item.show == item.shown:
+                return None
+            try:
+                await self._show_status(item)
+            except TelegramUnavailable:
+                return PAUSE
+            except TelegramError as error:
+                log.warning("Could not show a message status (%d)", error.code)
+            self.store.set_shown(outbox_id, item.show)
+
+    async def _show_status(self, item: Outgoing) -> None:
+        if item.show == "seen":
+            await self.telegram.react(item.telegram_id, "👀")
+            return
+        if item.show == "sent":
+            await self.telegram.react(item.telegram_id, "👍")
+            if item.note_id:
+                await self.telegram.delete(item.note_id)
+                self.store.note(item.id, None)
+            return
+        if item.shown and item.show not in ("waiting", "checking"):
+            await self.telegram.react(item.telegram_id, None)
+        text, buttons = render.note(item)
+        if item.note_id and await self.telegram.edit_text(item.note_id, text, buttons=buttons):
+            return
+        note_id = await self.telegram.send_text(
+            text, item.topic_id, reply_to=item.telegram_id, buttons=buttons,
+            silent=item.show in ("waiting", "checking"),
+        )  # fmt: skip
+        self.store.note(item.id, note_id)
+
+    async def _read(self, conversation_id: int) -> float | None:
+        conversation = self.store.conversation(conversation_id)
+        if not conversation or conversation.state != "enabled" or not conversation.read_wanted:
+            return None
+        if not self.bale.online or not self._current:
+            return None
+        try:
+            await self.bale.mark_read(conversation.peer, conversation.read_wanted)
+        except NotConnected:
+            return None
+        except NoAnswer:
+            return 10
+        except Refused:
+            self.store.read_finished(conversation_id, conversation.read_wanted, ok=False)
+            text = "Bale did not accept the read mark for this chat."
+            self._spawn(self._say(text, conversation.topic_id, None))
+            return None
+        self.store.read_finished(conversation_id, conversation.read_wanted, ok=True)
+        self.panels.kick(conversation_id)
+        return None
+
+
+_UNSAFE = re.compile(r'[\x00-\x1f/\\:"]+')
+_EXTENSIONS = {"photo": "jpg", "video": "mp4", "gif": "mp4", "voice": "ogg", "audio": "mp3"}
+
+
+def _file_name(media: Media) -> str:
+    name = _UNSAFE.sub("_", media.name).strip(". ")[-120:]
+    if not name:
+        return f"{media.kind}.{_EXTENSIONS.get(media.kind, 'bin')}"
+    if media.kind == "voice" and "." not in name:
+        return f"{name}.ogg"
+    return name

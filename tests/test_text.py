@@ -1,0 +1,116 @@
+"""Text end to end: the real adapters between a fake Bale server and a fake Bot API."""
+
+from __future__ import annotations
+
+from conftest import eventually
+from fake_bale import FAMILY, ME, OMID, SARA
+
+
+async def test_message_prompt_sync_and_answer(world):
+    await world.start()
+    await world.bale.write(SARA, SARA.id, "سلام 😂\nخوبی؟")
+    await eventually(lambda: world.telegram.panel("Sara"))
+    world.telegram.press(world.telegram.panel("Sara"), "Sync")
+    await eventually(lambda: world.telegram.chat("Sara") == ["سلام 😂\nخوبی؟"])
+
+    topic = world.telegram.topic("Sara")
+    sent = world.telegram.send(topic, "  خوبم ❤️\n  تو چطوری؟  ")
+    await eventually(lambda: world.bale.texts(SARA)[-1] == "  خوبم ❤️\n  تو چطوری؟  ")
+    await eventually(lambda: world.telegram.reactions.get(sent) == "👍")
+    await world.quiet()
+    assert world.telegram.chat("Sara") == ["سلام 😂\nخوبی؟"], "the answer must not echo back"
+    assert world.telegram.notes() == []
+
+
+async def test_live_messages_keep_their_order(world):
+    await world.start()
+    await world.sync(SARA, "Sara", "0")
+    for number in range(1, 30):
+        await world.bale.write(SARA, SARA.id, str(number))
+    await eventually(lambda: world.telegram.chat("Sara") == [str(n) for n in range(30)])
+
+
+async def test_two_chats_never_mix(world):
+    await world.start()
+    sara, omid = await world.sync(SARA, "Sara"), await world.sync(OMID, "Omid")
+    for number in range(8):
+        world.telegram.send(sara, f"to Sara {number}")
+        world.telegram.send(omid, f"to Omid {number}")
+    await eventually(lambda: len(world.bale.sends) == 16)
+    assert world.bale.texts(SARA)[1:] == [f"to Sara {n}" for n in range(8)]
+    assert world.bale.texts(OMID)[1:] == [f"to Omid {n}" for n in range(8)]
+
+
+async def test_group_messages_name_the_sender(world):
+    await world.start()
+    await world.sync(FAMILY, "Family", "dinner?")
+    await world.bale.write(FAMILY, OMID.id, "yes")
+    await eventually(lambda: world.telegram.chat("Family") == ["Sara\ndinner?", "Omid\nyes"])
+    world.telegram.send(world.telegram.topic("Family"), "me too")
+    await eventually(lambda: world.bale.texts(FAMILY)[-1] == "me too")
+    assert world.bale.sends[-1][:2] == (FAMILY, 2)
+
+
+async def test_own_messages_from_another_device_appear_once(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await world.bale.write(SARA, ME, "typed in Bale")
+    await eventually(lambda: "You, from Bale\ntyped in Bale" in world.telegram.chat("Sara"))
+    # Bale can also announce an own message without its content.
+    stored = await world.bale.write(SARA, ME, "second", announce=False)
+    await world.bale.announce_own(SARA, stored)
+    await eventually(lambda: "You, from Bale\nsecond" in world.telegram.chat("Sara"))
+    await world.bale.announce(SARA, stored)
+    await world.quiet()
+    assert len(world.telegram.chat("Sara")) == 3
+
+
+async def test_replies_quote_the_right_message_in_both_directions(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara", "question one")
+    second = await world.bale.write(SARA, SARA.id, "question two")
+    await eventually(lambda: len(world.telegram.chat("Sara")) == 2)
+    shown = {m.text: m.id for m in world.telegram.shown.values()}
+
+    world.telegram.send(topic, "answer two", reply_to=shown["question two"])
+    await eventually(lambda: world.bale.texts(SARA)[-1] == "answer two")
+    assert world.bale.chats[SARA][-1].quote[1] == {1: second.id}
+    assert world.bale.chats[SARA][-1].quote[4] == second.date
+
+    # Bale to Telegram: a reply to the owner's own Telegram message.
+    mine = world.telegram.send(topic, "dinner at 8")
+    await eventually(lambda: world.telegram.reactions.get(mine) == "👍")
+    await world.bale.write(SARA, SARA.id, "ok!", quote=world.bale.chats[SARA][-1])
+    await eventually(lambda: world.telegram.chat("Sara")[-1] == "ok!")
+    assert max(world.telegram.shown.values(), key=lambda m: m.id).reply_to == mine
+
+
+async def test_reply_to_a_message_from_before_the_bridge_shows_the_quote(world):
+    old = await world.bale.write(SARA, SARA.id, "an old plan")
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await world.bale.write(SARA, SARA.id, "about this", quote=old)
+    await eventually(lambda: world.telegram.chat("Sara")[-1] == "an old plan\nabout this")
+
+
+async def test_reply_to_a_message_still_in_the_queue(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    await world.bale.go_down()
+    await eventually(lambda: not world.user.online)
+    first = world.telegram.send(topic, "first")
+    world.telegram.send(topic, "about first", reply_to=first)
+    await eventually(lambda: len(world.telegram.notes()) == 2)
+    world.bale.down = False
+    await eventually(lambda: world.bale.texts(SARA)[-2:] == ["first", "about first"])
+    sent_first, sent_second = world.bale.chats[SARA][-2:]
+    assert sent_second.quote[1] == {1: sent_first.id}
+
+
+async def test_long_text_is_split_without_loss(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    text = "سلام 😂 " * 1500
+    await world.bale.write(SARA, SARA.id, text)
+    await eventually(lambda: "".join(world.telegram.chat("Sara")[1:]) == text)
+    assert len(world.telegram.chat("Sara")) > 3
