@@ -362,7 +362,7 @@ async def test_waiting_time_starts_when_the_attempt_ends(world, monkeypatch):
     topic = await world.sync(SARA, "Sara")
     world.bale.push = False
     world.bale.lose_answers = 1
-    send, find = world.user.send, world.user.find_message
+    send, find, looks = world.user.send, world.user.find_message, []
 
     async def slow(peer, chat_type, message_id, *rest):
         nonlocal now
@@ -373,15 +373,16 @@ async def test_waiting_time_starts_when_the_attempt_ends(world, monkeypatch):
             now += 60_000
 
     async def look(*args):
-        found = await find(*args)
+        looks.append(await find(*args))
         world.bale.hidden = set()  # history shows it from the next look on
-        return found
+        return looks[-1]
 
     monkeypatch.setattr(world.user, "send", slow)
     monkeypatch.setattr(world.user, "find_message", look)
     message = world.telegram.send(topic, "once")
     await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
     assert len(world.bale.sends) == 1
+    assert looks[0] is None and looks[-1] is not None
 
 
 async def test_an_unanswered_check_does_not_block_a_new_decision(world, monkeypatch):

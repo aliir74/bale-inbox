@@ -273,7 +273,7 @@ def test_private_files(tmp_path):
 @pytest.fixture
 def clock(monkeypatch):
     """The pacer's own time. Only its waits move it."""
-    now = [0.0]
+    now = [1000.0]
 
     async def sleep(seconds: float) -> None:
         now[0] += seconds
@@ -287,13 +287,13 @@ async def test_pacer_allows_a_burst_then_slows_down(clock):
     pacer = Pacer(rate=2, burst=3)
     for _ in range(3):
         await pacer.wait()
-    assert clock == [0]
+    assert clock == [1000]
     await pacer.wait()
-    assert clock == [0.5]
+    assert clock == [1000.5]
 
 
 async def test_pacer_waits_as_long_as_telegram_asks(clock):
     pacer = Pacer()
     pacer.block(30)
     await pacer.wait()
-    assert clock == [30]
+    assert clock == [1030]
