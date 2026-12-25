@@ -139,6 +139,17 @@ async def test_late_copies_show_their_time_and_only_the_newest_rings(world, monk
     assert [m.silent for m in copies] == [True, True, False]
 
 
+async def test_a_first_catch_up_makes_one_sound(world):
+    await world.start()
+    for text in ("one", "two", "three"):
+        await world.bale.write(SARA, SARA.id, text)
+    await eventually(lambda: world.telegram.panel("Sara"))
+    world.telegram.press(world.telegram.panel("Sara"), "Sync")
+    await eventually(lambda: world.telegram.chat("Sara") == ["one", "two", "three"])
+    copies = [m for m in world.telegram.shown.values() if m.text in ("one", "two", "three")]
+    assert [m.silent for m in copies] == [True, True, False]
+
+
 async def test_messages_on_time_carry_no_time(world):
     await world.start()
     await world.sync(SARA, "Sara")

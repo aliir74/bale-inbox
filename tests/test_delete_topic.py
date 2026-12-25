@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import asyncio
 
 from conftest import eventually
 from fake_bale import FAMILY, OMID, SARA
-from fake_telegram import OWNER
 
-from bale_inbox import render
-from bale_inbox.bale.models import USER, Peer, PeerInfo
-from bale_inbox.bridge import Bridge
+from bale_inbox import bridge, render
 from bale_inbox.store import Store
 
 SECRET = "the-secret-body"
@@ -130,6 +127,7 @@ async def test_a_deletion_is_finished_after_a_crash(world):
     world.telegram.press(panel, "Delete topic")
     await world.start()
     await eventually(lambda: world.telegram.topics == {})
+    await eventually(lambda: world.store.topics_to_delete() == [])
     world.store.set(f"delete_topic:{topic}", 1)  # the process died before it noted the success
     await world.restart()
     await eventually(lambda: world.store.topics_to_delete() == [])
@@ -162,6 +160,63 @@ async def test_a_refused_deletion_is_reported_and_the_chat_stays_off(world):
     await eventually(lambda: any("not linked" in n.text for n in world.telegram.notes()))
     await world.quiet()
     assert world.bale.sends == [] and world.store.topics_to_delete() == []
+
+
+async def test_a_refusal_is_told_even_if_telegram_loses_the_first_try(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.telegram.refuse_delete = True
+    await ask(world, "Sara")
+    world.telegram.fail_after = 0
+    world.telegram.press(world.telegram.panel("Sara"), "Delete topic")
+    await eventually(lambda: world.store.deletion_refused(topic))
+    await world.restart()
+    warnings = lambda: [m for m in world.telegram.shown.values() if "Delete it yourself" in m.text]  # noqa: E731
+    await eventually(warnings)
+    await eventually(lambda: world.store.topics_to_delete() == [])
+    await world.restart()
+    await world.quiet()
+    assert [m.topic for m in warnings()] == [topic]
+    assert world.telegram.calls.count("deleteForumTopic") == 1
+    assert not any("deleted" in answer for answer in world.telegram.answers)
+
+
+async def test_the_question_keeps_its_buttons_during_another_change(world):
+    """The answer to an older edit arrives after /delete moved the buttons."""
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    older, moved = asyncio.Event(), asyncio.Event()
+    world.telegram.gates = [("editMessageText", older), ("editMessageText", moved)]
+    world.telegram.send(topic, "/read")
+    await eventually(lambda: len(world.telegram.gates) == 1)
+    world.telegram.send(topic, "/delete")
+    await eventually(lambda: world.telegram.gates == [])
+    older.set()
+    await world.quiet()
+    moved.set()
+    await world.quiet()
+    panel = world.telegram.panel("Sara")
+    assert panel.text.startswith("Delete this topic")
+    world.telegram.press(panel, "Delete topic")
+    await eventually(lambda: world.telegram.topics == {})
+
+
+async def test_a_new_topic_has_nothing_to_mark_read(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await ask(world, "Sara")
+    world.telegram.press(world.telegram.panel("Sara"), "Delete topic")
+    await eventually(lambda: world.telegram.topics == {})
+    world.telegram.send(None, "/chats")
+    await eventually(lambda: world.store.get("list_id") == str(chats_list(world).id))
+    world.telegram.press(chats_list(world), "Sync: Sara")
+    await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
+    world.telegram.send(world.telegram.topic("Sara"), "/read")
+    await eventually(lambda: "There is nothing to mark as read." in world.telegram.everything())
+    fresh = await world.bale.write(SARA, SARA.id, "fresh")
+    await eventually(lambda: "fresh" in world.telegram.chat("Sara"))
+    world.telegram.send(world.telegram.topic("Sara"), "/read")
+    await eventually(lambda: world.bale.reads == [(SARA, fresh.date)])
 
 
 async def test_waiting_messages_are_cancelled_with_the_topic(world):
@@ -205,18 +260,36 @@ async def test_only_the_owner_can_delete(world):
     assert world.telegram.topic("Sara") == topic
 
 
-def test_a_long_list_keeps_every_chat_without_a_topic(tmp_path):
+async def test_a_long_list_has_pages(world, monkeypatch):
+    monkeypatch.setattr(bridge, "LIST_PAGE", 1)
+    await world.start()
+    for peer, name in ((OMID, "Omid"), (SARA, "Sara")):
+        await world.sync(peer, name)
+        await ask(world, name)
+        world.telegram.press(world.telegram.panel(name), "Delete topic")
+        await eventually(lambda: world.telegram.topics == {})
+    labels = lambda: [b["text"] for row in chats_list(world).buttons for b in row]  # noqa: E731
+    world.telegram.send(None, "/chats")
+    await eventually(lambda: labels() == ["Sync: Omid", "Next page"])
+    await eventually(lambda: world.store.get("list_id") == str(chats_list(world).id))
+    world.telegram.press_data(chats_list(world).id + 1, None, "l:1")  # not the list
+    await eventually(lambda: "This button is out of date." in world.telegram.answers)
+    assert labels() == ["Sync: Omid", "Next page"]
+    world.telegram.press(chats_list(world), "Next page")
+    await eventually(lambda: labels() == ["Sync: Sara", "Previous page"])
+    assert chats_list(world).text.endswith("Page 2 of 2")
+    world.telegram.press(chats_list(world), "Sync: Sara")
+    await eventually(lambda: labels() == ["Stop: Sara", "Previous page"])
+    await eventually(lambda: list(world.telegram.topics.values()) == ["Sara"])
+
+
+def test_the_question_is_true_for_an_excluded_chat(tmp_path):
     store = Store(tmp_path / "bridge.sqlite3")
-    bridge = Bridge(store, None, SimpleNamespace(owner=OWNER), tmp_path)
-    for number in range(60):
-        found = store.discover(Peer(USER, 5000 + number), 1, incoming=True)
-        store.classify(found.id, PeerInfo(f"Person {number:02}", 1, None))
-        store.set_topic(found.id, 100 + number)
-    hidden = store.by_topic(159)
-    store.delete_topic(hidden.id)
-    text, buttons = bridge._chats()
-    assert len(buttons) == 40 and "Sync: Person 59" in str(buttons)
-    assert text.endswith("and 20 more")
+    found = store.discover(SARA, 1, incoming=True)
+    assert "/chats" in render.panel(store.conversation(found.id), True)[0].text
+    store.exclude(found.id)
+    text = render.panel(store.conversation(found.id), True)[0].text
+    assert "/chats" not in text and "never synced" in text
 
 
 def test_panels_are_redrawn_once_after_an_update(tmp_path):

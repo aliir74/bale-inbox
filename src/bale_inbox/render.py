@@ -55,10 +55,14 @@ def panel(conversation: Conversation, confirming: bool = False) -> tuple[Rich, B
     name = topic_name(conversation)
     if confirming:
         text = Rich("Delete this topic and everything in it? Telegram cannot bring it back.\n\n")
-        text.add(name, "bold").add(
-            " stays on Bale with all its messages. New ones are not copied here, and the bot does"
-            " not ask again. To sync the chat later, use /chats."
-        )
+        text.add(name, "bold").add(" stays on Bale with all its messages. ")
+        if conversation.state == "excluded":
+            text.add("It is excluded in the settings, so it is never synced.")
+        else:
+            text.add(
+                "New ones are not copied here, and the bot does not ask again."
+                " To sync the chat later, use /chats."
+            )
         return text, [[action("Delete topic", "delete"), action("Keep it", "keep")]]
     if conversation.state == "pending":
         text = Rich("New message in " if conversation.peer_type == GROUP else "New message from ")

@@ -375,13 +375,16 @@ class Store:
                     conversation_id,
                 )
 
-    def set_panel(self, conversation_id: int, topic_id: int, panel_id: int, shown: int) -> None:
+    def set_panel(self, seen: Conversation, panel_id: int) -> None:
+        """This message shows `seen`. Void if the panel was moved in the meantime."""
         self._run(
-            "UPDATE conversations SET panel_id = ?, panel_shown = ? WHERE id = ? AND topic_id = ?",
+            "UPDATE conversations SET panel_id = ?, panel_shown = ?"
+            " WHERE id = ? AND topic_id = ? AND panel_id IS ?",
             panel_id,
-            shown,
-            conversation_id,
-            topic_id,
+            seen.panel_rev,
+            seen.id,
+            seen.topic_id,
+            seen.panel_id,
         )
 
     def renew_panel(self, conversation_id: int) -> None:
@@ -456,6 +459,13 @@ class Store:
         rows = self._all("SELECT key FROM meta WHERE key GLOB 'delete_topic:*'")
         return [int(row["key"].split(":")[1]) for row in rows]
 
+    def refuse_deletion(self, topic_id: int) -> None:
+        """Telegram keeps the topic. The entry stays until the owner has been told."""
+        self.set(f"delete_topic:{topic_id}", "refused")
+
+    def deletion_refused(self, topic_id: int) -> bool:
+        return self.get(f"delete_topic:{topic_id}") == "refused"
+
     def topic_deleted(self, topic_id: int) -> None:
         self._run("DELETE FROM meta WHERE key = ?", f"delete_topic:{topic_id}")
 
@@ -466,9 +476,11 @@ class Store:
             if not conversation or conversation.state not in ("pending", "ignored"):
                 return False
             if conversation.state == "ignored":
-                # Bale's clock may be ahead of this one, so also start after everything that
-                # was announced while the chat was ignored.
-                start = max(now_ms(), conversation.heard + 1)
+                # Only a first guess, because Bale's clock can differ from this one. Bale's
+                # history settles it in `start_at`, before anything is copied.
+                now = now_ms()
+                start = max(now, conversation.heard + 1)
+                self.set(f"reopened:{conversation_id}", f"{now} {conversation.heard}")
                 self._run(
                     "UPDATE conversations SET since = ?, floor = ?, hidden_before = ?, trim_own = 0"
                     " WHERE id = ?",
@@ -484,6 +496,46 @@ class Store:
                 conversation_id,
             )
             return True
+
+    def reopened(self, conversation_id: int) -> tuple[int, int] | None:
+        """Set while a chat that is synced again after Ignore has no settled start.
+
+        When the owner pressed Sync, by this clock, and the newest Bale date heard before that.
+        """
+        value = self.get(f"reopened:{conversation_id}")
+        if value is None:
+            return None
+        pressed, heard = value.split()
+        return int(pressed), int(heard)
+
+    def start_at(self, seen: Conversation, start: int) -> bool:
+        """Copy only messages from this Bale date on. False if the owner decided again."""
+        with self.transaction():
+            current = self.conversation(seen.id)
+            if not current or current.state != "enabled" or current.epoch != seen.epoch:
+                return False
+            self._run(
+                "UPDATE conversations SET since = ?, floor = ?, hidden_before = ? WHERE id = ?",
+                start,
+                start,
+                start,
+                seen.id,
+            )
+            self._run("DELETE FROM meta WHERE key = ?", f"reopened:{seen.id}")
+            return True
+
+    def tell(self, conversation_id: int, text: str) -> None:
+        """Keep a notice for the chat's topic until Telegram has it."""
+        lines = (self.notice(conversation_id) or "").splitlines()
+        if text not in lines:
+            self.set(f"notice:{conversation_id}", "\n".join([*lines, text]))
+
+    def notice(self, conversation_id: int) -> str | None:
+        return self.get(f"notice:{conversation_id}")
+
+    def told(self, conversation_id: int, text: str) -> None:
+        """Telegram has this notice. One that grew in the meantime stays."""
+        self._run("DELETE FROM meta WHERE key = ? AND value = ?", f"notice:{conversation_id}", text)
 
     def ignore(self, conversation_id: int) -> bool:
         """Opt out. Anything not delivered yet, in either direction, is dropped."""
@@ -507,6 +559,11 @@ class Store:
                 state,
                 _nonce(),
                 conversation_id,
+            )
+            self._run(
+                "DELETE FROM meta WHERE key IN (?, ?)",
+                f"notice:{conversation_id}",
+                f"reopened:{conversation_id}",
             )
             self._run(
                 "UPDATE messages SET state = 'skipped', payload = NULL"
@@ -542,7 +599,7 @@ class Store:
         )
 
     def want_read(self, conversation_id: int) -> bool:
-        """Ask to mark the chat read, up to the newest message the owner can see here.
+        """Ask to mark the chat read, up to the newest message in its current topic.
 
         Never past a message that is not shown yet. `since` is as far as history was read, so
         an own message sent after that point proves nothing about what came before it.
@@ -551,7 +608,9 @@ class Store:
             "SELECT MAX(m.date) AS date FROM messages m JOIN conversations c"
             " ON c.id = m.conversation_id WHERE c.id = ? AND m.state = 'delivered'"
             " AND m.date <= c.since AND m.date < COALESCE((SELECT MIN(date) FROM messages"
-            " WHERE conversation_id = c.id AND state = 'queued'), m.date + 1)",
+            " WHERE conversation_id = c.id AND state = 'queued'), m.date + 1)"
+            " AND EXISTS (SELECT 1 FROM links l WHERE l.conversation_id = c.id"
+            " AND l.bale_id = m.bale_id AND l.topic_id = c.topic_id)",
             conversation_id,
         )
         if not row or not row["date"]:
@@ -995,7 +1054,8 @@ class Store:
         return [
             r[0]
             for r in self._all(
-                "SELECT DISTINCT conversation_id FROM messages WHERE state = 'queued'"
+                "SELECT conversation_id FROM messages WHERE state = 'queued'"
+                " UNION SELECT CAST(SUBSTR(key, 8) AS INTEGER) FROM meta WHERE key GLOB 'notice:*'"
             )
         ]
 

@@ -88,3 +88,52 @@ async def test_a_stop_before_the_first_copy_loses_nothing(world):
     world.bale.gates.clear()
     await world.start()
     await eventually(lambda: world.telegram.chat("Sara") == ["one"])
+
+
+async def test_removing_an_exclusion_does_not_sync_the_person(world):
+    """The owner wrote to this person, who was excluded before or after that."""
+    await world.start()
+    await world.bale.write(SARA, ME, "I write first")
+    world.bridge.sweeps.kick(0)
+    await eventually(lambda: world.store.by_peer(SARA).state == "quiet")
+    await world.stop()
+    world.options = {"excluded_users": frozenset({SARA.id, OMID.id})}
+    await world.start()
+    assert world.store.by_peer(SARA).state == "excluded"
+    await world.bale.write(OMID, ME, "I write here too")
+    world.bridge.sweeps.kick(0)
+    await eventually(lambda: world.store.by_peer(OMID).state == "excluded")
+    await world.stop()
+    world.options = {"auto_sync_people": True}
+    await world.start()
+    for peer in (SARA, OMID):
+        await world.bale.write(peer, peer.id, SECRET)
+    await world.quiet()
+    assert world.telegram.topics == {} and SECRET not in world.telegram.everything()
+
+
+async def test_a_cut_history_is_announced_in_the_new_topic(world):
+    world.options = {"auto_sync_people": True, "catch_up": 2}
+    await world.start()
+    topic = asyncio.Event()  # Telegram creates it only after history was read
+    world.telegram.gates = [("createForumTopic", topic)]
+    for text in ("one", "two", "three"):
+        await world.bale.write(SARA, SARA.id, text, announce=False)
+    await world.bale.write(SARA, SARA.id, "four")
+    await eventually(lambda: world.store.counts()["to_telegram"] == 2)
+    topic.set()
+    notice = "Only the newest 2 messages are copied. Older ones stay on Bale."
+    await eventually(lambda: world.telegram.chat("Sara") == [notice, "three", "four"])
+
+
+async def test_a_first_message_that_history_shows_late_arrives_soon(world):
+    world.options = {"auto_sync_people": True}
+    await world.start()
+    first = await world.bale.write(SARA, SARA.id, "one", announce=False)
+    world.bale.hidden = {first.id}
+    await world.bale.announce(SARA, first)
+    await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
+    await eventually(lambda: world.bale.requests.count("LoadHistory") >= 2)
+    assert world.telegram.chat("Sara") == []
+    world.bale.hidden = set()
+    await eventually(lambda: world.telegram.chat("Sara") == ["one"])

@@ -43,6 +43,8 @@ SETTLE = 30.0  # seconds before "not in history" proves that a message did not a
 LATE = 10 * 60_000  # a copy that comes this much later shows when the message was written
 PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
 CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
+CLOCK_DOUBT = 60_000  # a message dated this long after a press was surely written after it
+LIST_PAGE = 40  # chats on one page of the list
 
 
 class _Later(Exception):
@@ -91,6 +93,9 @@ class Bridge:
         )  # fmt: skip
         # Announced messages that history did not show yet: {chat: {id: (date, tries)}}
         self._expected: dict[int, dict[int, tuple[int, int]]] = {}
+        # The first message announced after an ignored chat was synced again: {chat: date}
+        self._first_new: dict[int, int] = {}
+        self._online_at = 0  # when this connection to Bale began, by this clock
         # Everything the owner did in Telegram so far was read. Until then nothing is sent or
         # delivered, because the next update could be an Ignore or a Cancel.
         self._current = False
@@ -108,8 +113,10 @@ class Bridge:
         self.store.tidy()
         self.store.baseline()
         self.store.redraw_panels(render.PANEL_VERSION)
-        for conversation in self.store.conversations("new", "pending", "enabled", "ignored"):
-            if conversation.peer_type == USER and conversation.peer_id in self._excluded_users:
+        for conversation in self.store.conversations(
+            "quiet", "new", "pending", "enabled", "ignored"
+        ):
+            if self._left_out(conversation.peer):
                 self.store.exclude(conversation.id)
         self.bale.on_hint = self._hint
         self.bale.on_online = self._online
@@ -128,6 +135,7 @@ class Bridge:
     def _online(self) -> None:
         """Bale is back. First read what the owner did in Telegram meanwhile, then resume."""
         self._told_rejected = False
+        self._online_at = now_ms()
         self._current = False
         self._check_now.set()
         self.sweeps.kick(0)
@@ -158,8 +166,15 @@ class Bridge:
     def _rejected(self) -> None:
         if not self._told_rejected:
             self._told_rejected = True
-            text = "Bale refused the saved login. Run bale-inbox login on the Mac, then restart."
-            self._spawn(self._say(text, None, None))
+            self._spawn(self._tell_rejected())
+
+    async def _tell_rejected(self) -> None:
+        text = "Bale refused the saved login. Run bale-inbox login on the Mac, then restart."
+        try:
+            await self._say(text, None, None)
+        except TelegramError:
+            self._told_rejected = False  # so the next refusal says it again
+            raise
 
     def _spawn(self, work: Coroutine[Any, Any, Any]) -> None:
         async def guarded() -> None:
@@ -269,19 +284,20 @@ class Bridge:
         chats = self.store.conversations("pending", "enabled", "ignored")
         if not chats:
             return "No chats yet. A topic appears when someone writes to you on Bale.", []
-        if len(chats) > 40:  # a chat without a topic can only be changed here, so it comes first
-            chats.sort(key=lambda chat: chat.topic_id is not None)
-        shown = chats[:40]
+        pages = -(-len(chats) // LIST_PAGE)
+        page = max(0, min(int(self.store.get("list_page") or 0), pages - 1))
         lines, buttons = [], []
-        for chat in shown:
+        for chat in chats[page * LIST_PAGE : (page + 1) * LIST_PAGE]:
             name = render.topic_name(chat)
             mark = {"enabled": "✅", "ignored": "🔕", "pending": "❔"}[chat.state]
             lines.append(f"{mark} {name[:60]}")
             verb = "ignore" if chat.state == "enabled" else "sync"
             label = ("Stop: " if verb == "ignore" else "Sync: ") + name[:40]
             buttons.append([render.button(label, f"c:{chat.id}:{chat.nonce}:{verb}")])
-        if len(chats) > len(shown):
-            lines.append(f"and {len(chats) - len(shown)} more")
+        if pages > 1:
+            lines.append(f"\nPage {page + 1} of {pages}")
+            turns = (("Previous page", page - 1), ("Next page", page + 1))
+            buttons.append([render.button(t, f"l:{to}") for t, to in turns if 0 <= to < pages])
         return "✅ synced   🔕 ignored   ❔ waiting for you\n\n" + "\n".join(lines), buttons
 
     async def _send_chats(self, topic: int | None) -> None:
@@ -306,15 +322,37 @@ class Bridge:
             if incoming and hint.date > baseline:
                 # Start from the baseline, not from this message: a chat with no record yet
                 # may have earlier unseen messages from an outage.
-                found = self.store.discover(hint.peer, baseline + 1, incoming=True)
-                self.store.hear(found.id, hint.date)
-                self.panels.kick(found.id)
+                self._found(hint.peer, baseline + 1, hint.message_id, hint.date, incoming=True)
             return
         self.store.hear(conversation.id, hint.date)
         if conversation.state == "new":
-            self.panels.kick(conversation.id)
+            self._offer(conversation, hint.message_id, hint.date)
         elif conversation.state == "enabled":
+            reopened = self.store.reopened(conversation.id)
+            # Announced on a connection that is older than the press, so it was written after it.
+            if reopened and self._online_at <= reopened[0] and hint.date > reopened[1]:
+                self._first_new.setdefault(conversation.id, hint.date)
             self._look_for(conversation, hint.message_id, hint.date)
+
+    def _found(self, peer: Peer, since: int, message_id: int, date: int, *, incoming: bool) -> None:
+        """Record a chat the bridge has not offered yet, and offer it if someone else wrote."""
+        found = self.store.discover(peer, since, incoming=incoming)
+        self.store.hear(found.id, date)
+        if self._left_out(peer):
+            self.store.exclude(found.id)
+        elif incoming:
+            self._offer(found, message_id, date)
+
+    def _offer(self, conversation: Conversation, message_id: int, date: int) -> None:
+        if self._auto(conversation.peer):  # history may not show the message yet
+            self._expected.setdefault(conversation.id, {}).setdefault(message_id, (date, 0))
+        self.panels.kick(conversation.id)
+
+    def _auto(self, peer: Peer) -> bool:
+        return self._auto_sync_people and peer.type == USER
+
+    def _left_out(self, peer: Peer) -> bool:
+        return peer.type == USER and peer.id in self._excluded_users
 
     def _look_for(self, conversation: Conversation, message_id: int, date: int) -> None:
         """Bale says that an enabled chat has this message. Read it, unless it is known."""
@@ -396,10 +434,8 @@ class Bridge:
             incoming = any(
                 m.sender_id != self.bale.me and m.content.kind != "service" for m in messages
             )
-        found = self.store.discover(peer, start if incoming else dialog.date, incoming=incoming)
-        self.store.hear(found.id, dialog.date)
-        if incoming:
-            self.panels.kick(found.id)
+        since = start if incoming else dialog.date
+        self._found(peer, since, dialog.message_id, dialog.date, incoming=incoming)
 
     async def _sync(self, conversation_id: int) -> float | None:
         """Read new history of an enabled chat into the delivery queue."""
@@ -409,9 +445,12 @@ class Bridge:
             return None
         if not conversation.dirty or not self.bale.online:
             return None
-        announced = [date for date, _ in self._expected.get(conversation_id, {}).values()]
-        start = max(conversation.floor, min([conversation.since, *announced]) - OVERLAP)
         try:
+            if self.store.reopened(conversation_id):
+                await self._settle_start(conversation)
+                return 0.001  # look at the chat again and read from there
+            announced = [date for date, _ in self._expected.get(conversation_id, {}).values()]
+            start = max(conversation.floor, min([conversation.since, *announced]) - OVERLAP)
             messages, truncated = await self.bale.messages_since(
                 conversation.peer, start, self._catch_up
             )
@@ -419,10 +458,11 @@ class Bridge:
             return None
         except NoAnswer:
             return PAUSE
-        stored = self.store.ingest(conversation, messages, self.bale.me, truncated=truncated)
-        if truncated and stored and conversation.topic_id:
-            text = f"Only the newest {self._catch_up} messages are copied. Older ones stay on Bale."
-            self._spawn(self._say(text, conversation.topic_id, None))
+        with self.store.transaction():
+            stored = self.store.ingest(conversation, messages, self.bale.me, truncated=truncated)
+            if truncated and stored:
+                limit = f"Only the newest {self._catch_up} messages are copied."
+                self.store.tell(conversation_id, f"{limit} Older ones stay on Bale.")
         self.deliveries.kick(conversation_id)
         self._show_statuses()  # history may have confirmed a send
         delay = self._missing(conversation_id)
@@ -430,6 +470,29 @@ class Bridge:
         if delay is None and current and current.dirty:
             return 0.05  # the decision changed while history was loading, so read it again
         return delay
+
+    async def _settle_start(self, conversation: Conversation) -> None:
+        """Find where copying begins in a chat that is synced again after Ignore.
+
+        What was written while the chat was ignored stays on Bale. Dates alone cannot tell,
+        because the two clocks can differ. So all that Bale has now counts as old, except from
+        the first message Bale announced after the press, or from a date well after the press.
+        """
+        reopened = self.store.reopened(conversation.id)
+        assert reopened
+        pressed, heard = reopened
+        page = await self.bale.history(conversation.peer, limit=20)
+        after_all = max([heard, *(message.date for message in page)]) + 1
+        first_new = self._first_new.pop(conversation.id, after_all)
+        start = max(heard + 1, min(after_all, first_new, pressed + CLOCK_DOUBT))
+        in_doubt = any(
+            message.sender_id != self.bale.me and max(pressed, heard + 1) <= message.date < start
+            for message in page
+        )
+        with self.store.transaction():
+            if self.store.start_at(conversation, start) and in_doubt:
+                text = "Messages from the moment you pressed Sync are only on Bale."
+                self.store.tell(conversation.id, text)
 
     def _missing(self, conversation_id: int) -> float | None:
         """Look again if Bale announced a message that its history does not show yet."""
@@ -456,9 +519,10 @@ class Bridge:
             try:
                 if conversation.state == "new":
                     info = await self._classify(conversation.peer)
-                    auto = self._auto_sync_people and conversation.peer_type == USER
+                    auto = self._auto(conversation.peer)
                     self.store.classify(conversation_id, info, enable=auto)
                     if info.excluded:
+                        self._expected.pop(conversation_id, None)
                         log.info("Skipped a chat: %s", info.excluded)
                     elif auto:
                         self.syncs.kick(conversation_id)
@@ -502,29 +566,32 @@ class Bridge:
                 buttons=buttons,
                 silent=conversation.state != "pending",
             )
-        self.store.set_panel(
-            conversation.id, conversation.topic_id, panel_id, conversation.panel_rev
-        )
+        self.store.set_panel(conversation, panel_id)
 
     async def _remove_topic(self, topic_id: int) -> float | None:
         """Delete a topic the owner gave up. No chat points at it any more."""
+        refused = self.store.deletion_refused(topic_id)
         try:
-            await self.telegram.delete_topic(topic_id)
+            if refused:
+                text = "Telegram did not delete this topic. Delete it yourself. It is not synced."
+                await self._say(text, topic_id, None)
+            else:
+                await self.telegram.delete_topic(topic_id)
         except TelegramUnavailable:
             return PAUSE
         except TopicGone:
             pass  # deleted by an earlier try, or by the owner
         except TelegramError as error:
             log.warning("Telegram did not delete a topic (%d)", error.code)
-            if error.code != 400:
+            if refused or error.code != 400:
                 return 60
-            text = "Telegram did not delete this topic. Delete it yourself. It is not synced."
-            self._spawn(self._say(text, topic_id, None))
+            self.store.refuse_deletion(topic_id)
+            return 0.001  # now tell the owner
         self.store.topic_deleted(topic_id)
         return None
 
     async def _classify(self, peer: Peer) -> PeerInfo:
-        if peer.type == USER and peer.id in self._excluded_users:
+        if self._left_out(peer):
             return PeerInfo("", 0, "excluded in the configuration")
         return await self.bale.describe(peer)
 
@@ -536,15 +603,20 @@ class Bridge:
             if not conversation or conversation.state != "enabled" or not self._current:
                 return None
             item = self.store.next_queued(conversation_id)
-            if not item:
+            notice = self.store.notice(conversation_id)
+            if not item and not notice:
                 return None
             if conversation.topic_id is None:
                 if not self.panels.waiting(conversation_id):
                     self.panels.kick(conversation_id)
                 return None
-            path = self._media_dir / f"in-{conversation_id}-{item.bale_id}"
+            path = self._media_dir / f"in-{conversation_id}-{item.bale_id if item else 0}"
             try:
-                await self._deliver_one(conversation, item, path)
+                if notice:  # it explains the messages after it
+                    await self._say(notice, conversation.topic_id, None)
+                    self.store.told(conversation_id, notice)
+                elif item:
+                    await self._deliver_one(conversation, item, path)
             except _Later as later:
                 return later.delay
             except Withdrawn:
@@ -576,7 +648,7 @@ class Bridge:
         copy = render.bale_message(
             conversation, message, self.bale.me, name, quoted is not None, late
         )
-        if late and self.store.queued(conversation.id) > 1:
+        if self.store.queued(conversation.id) > 1:
             copy.silent = True  # while catching up, only the newest message makes a sound
         if copy.media and not item.progress and not await self._fetch(item, copy, path):
             return  # it is stored as text now, so the next round shows it

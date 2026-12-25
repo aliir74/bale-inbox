@@ -46,6 +46,7 @@ class FakeTelegram:
     misfile: int = 0  # accept this many messages for a missing topic, but file them elsewhere
     refuse_kinds: set[str] = field(default_factory=set)
     refuse_delete: bool = False  # Telegram keeps a topic it was told to delete
+    gates: list[tuple[str, asyncio.Event]] = field(default_factory=list)  # calls that must wait
     proxy_error: int | None = None  # a server in between refuses one upload with an HTML page
     calls: list[str] = field(default_factory=list)
     next_id: int = 100
@@ -170,6 +171,9 @@ class FakeTelegram:
                         params[key] = value
         if self.down:
             return web.json_response({"ok": False, "error_code": 502, "description": "Bad Gateway"})
+        if gate := next((gate for gate in self.gates if gate[0] == method), None):
+            self.gates.remove(gate)
+            await gate[1].wait()
         self.calls.append(method)
         if method != "getUpdates":
             self.log += json.dumps(params, ensure_ascii=False) + file.decode("latin-1")

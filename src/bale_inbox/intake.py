@@ -180,8 +180,11 @@ class Intake:
         topic, message_id = _topic(message), message["message_id"]
         if name in ("start", "help"):
             return [Action("say", (HELP, topic, None))]
-        if name in ("status", "chats"):
-            return [Action("report" if name == "status" else "chats", (topic,))]
+        if name == "status":
+            return [Action("report", (topic,))]
+        if name == "chats":
+            self._store.set("list_page", 0)
+            return [Action("chats", (topic,))]
         conversation = self._store.by_topic(topic) if topic is not None else None
         if name in ("sync", "ignore", "read", "delete"):
             if conversation is None:
@@ -222,6 +225,8 @@ class Intake:
         parts = str(query.get("data") or "").split(":")
         if len(parts) == 4 and parts[0] == "c":
             answer, actions = self._chat_button(message, int(parts[1]), parts[2], parts[3])
+        elif len(parts) == 2 and parts[0] == "l":
+            answer, actions = self._page_button(message, int(parts[1]))
         elif len(parts) == 3 and parts[0] == "o":
             answer, actions = self._message_button(message, int(parts[1]), parts[2])
         return [*actions, Action("answer", (query["id"], answer))]
@@ -255,6 +260,13 @@ class Intake:
         answer, actions = self._decide(conversation_id, verb)
         return answer, actions + (refresh if on_list else [])
 
+    def _page_button(self, message: dict[str, Any], page: int) -> tuple[str, list[Action]]:
+        """Turn the page of the chat list."""
+        if str(message["message_id"]) != self._store.get("list_id"):
+            return STALE, []
+        self._store.set("list_page", page)
+        return "" if message.get("date") else EXPIRED, [Action("refresh_chats")]
+
     def _delete_button(self, conversation: Conversation, verb: str) -> tuple[str, list[Action]]:
         panel = Action("panel", (conversation.id,))
         if verb == "remove":
@@ -267,7 +279,7 @@ class Intake:
             return "Nothing was deleted.", [panel]
         if not self._store.delete_topic(conversation.id):
             return "A message is still on its way to Bale. Try again in a minute.", []
-        return "Topic deleted. The chat stays on Bale.", [
+        return "Deleting this topic. The chat stays on Bale.", [
             Action("delete_topic", (conversation.topic_id,))
         ]
 
