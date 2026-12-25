@@ -74,8 +74,8 @@ class BaleSession(AiohttpSession):
         )
         self._running = True
 
-    async def clock(self) -> tuple[int, int] | None:
-        """How far Bale's clock is ahead of this one in ms, at least and at most.
+    async def clock(self) -> int | None:
+        """How far Bale's clock is ahead of this one at most, in ms. None if Bale does not say.
 
         The WebSocket carries no time, but the same server dates its answer to a plain request.
         This request needs no login and does not carry one.
@@ -87,12 +87,11 @@ class BaleSession(AiohttpSession):
         try:
             limit = aiohttp.ClientTimeout(total=10)
             async with self.session.get(url, timeout=limit, allow_redirects=False) as answer:
-                answered = time.time()
                 date = parsedate_to_datetime(answer.headers["Date"]).timestamp()
         except (aiohttp.ClientError, OSError, TimeoutError, KeyError, ValueError):
             return None
-        # The date has whole seconds and was written at some point between the two moments.
-        return int((date - answered) * 1000), int((date + 1 - asked) * 1000) + 1
+        # The date has whole seconds and was written after the request left.
+        return int((date + 1 - asked) * 1000) + 1
 
     async def listen(self) -> None:
         """Read frames until the connection ends."""

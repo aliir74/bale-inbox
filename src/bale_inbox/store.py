@@ -484,12 +484,11 @@ class Store:
             if not conversation or conversation.state not in ("pending", "ignored"):
                 return False
             if conversation.state == "ignored":
-                # Bale dates messages with its own clock, and that is known only within limits.
-                # So start where every message is surely newer than this decision.
-                low, high = self.bale_clock()
-                now, unheard = now_ms(), conversation.heard + 1
-                start = max(now + high, unheard)
-                self.set(f"doubt:{conversation_id}", f"{max(now + low, unheard)} {start}")
+                # Only a first guess. `settle` corrects it with a fresh look at Bale's clock before
+                # anything is copied.
+                now = now_ms()
+                start = max(now + self.bale_clock(), conversation.heard + 1)
+                self.set(f"reopened:{conversation_id}", f"{now} {conversation.heard}")
                 self._run(
                     "UPDATE conversations SET since = ?, floor = ?, hidden_before = ?, trim_own = 0"
                     " WHERE id = ?",
@@ -506,27 +505,37 @@ class Store:
             )
             return True
 
-    def set_bale_clock(self, low: int, high: int) -> None:
-        self.set("clock", f"{low} {high}")
+    def set_bale_clock(self, ahead: int) -> None:
+        self.set("bale_ahead", ahead)
 
-    def bale_clock(self) -> tuple[int, int]:
-        """How far Bale's clock is ahead of this one, at least and at most."""
-        low, high = (self.get("clock") or f"{-UNKNOWN_CLOCK} {UNKNOWN_CLOCK}").split()
-        return int(low), int(high)
+    def bale_clock(self) -> int:
+        """How far Bale's clock is ahead of this one at most, in ms."""
+        return int(self.get("bale_ahead") or UNKNOWN_CLOCK)
 
-    def doubt(self, conversation: Conversation) -> int | None:
-        """Messages between this date and the chat's start stay on Bale, and the owner is told.
+    def reopened(self, conversation_id: int) -> bool:
+        """The chat is synced again after Ignore, and its start is not settled yet."""
+        return self.get(f"reopened:{conversation_id}") is not None
 
-        They can be from just before or just after the decision to sync an ignored chat again.
+    def settle(self, seen: Conversation) -> None:
+        """Start a chat that is synced again where every message is newer than that decision.
+
+        The first guess counts too: this clock may have been set right in the meantime.
         """
-        if value := self.get(f"doubt:{conversation.id}"):
-            begin, start = map(int, value.split())
-            if begin < start == conversation.floor:
-                return begin
-        return None
-
-    def doubt_told(self, conversation_id: int) -> None:
-        self._run("DELETE FROM meta WHERE key = ?", f"doubt:{conversation_id}")
+        with self.transaction():
+            current, value = self.conversation(seen.id), self.get(f"reopened:{seen.id}")
+            if not current or not value or current.epoch != seen.epoch:
+                return  # the owner decided again
+            pressed, heard = map(int, value.split())
+            start = max(current.floor, pressed + self.bale_clock(), heard + 1)
+            self._run(
+                "UPDATE conversations SET since = ?, floor = ?, hidden_before = ? WHERE id = ?",
+                start,
+                start,
+                start,
+                seen.id,
+            )
+            self._run("DELETE FROM meta WHERE key = ?", f"reopened:{seen.id}")
+            self._redraw(seen.id)
 
     def tell(self, conversation_id: int, text: str) -> None:
         """Keep a notice for the chat's topic until Telegram has it."""
@@ -567,7 +576,7 @@ class Store:
             self._run(
                 "DELETE FROM meta WHERE key IN (?, ?)",
                 f"notice:{conversation_id}",
-                f"doubt:{conversation_id}",
+                f"reopened:{conversation_id}",
             )
             self._run(
                 "UPDATE messages SET state = 'skipped', payload = NULL"

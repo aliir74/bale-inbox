@@ -90,8 +90,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
 - Stickers, polls and other special types are announced but not copied, and cannot be sent.
 - The first Sync and a long outage copy at most `CATCH_UP_LIMIT` messages for each chat. The topic says when older ones were left out.
-- Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale, also when a later message quotes them.
-- After Sync on an ignored chat, messages from about two seconds around the press stay on Bale, because nothing shows on which side of the press they were written. The topic says so. If Bale's server does not tell its time, the two seconds become a minute.
+- Sync after Ignore starts about two seconds after the bridge reads your press, because the two clocks never agree exactly. The message with the buttons shows the exact time. Everything from before it stays on Bale, also when a later message quotes it. If Bale's server does not tell its time, the start is a minute later.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
 - A deleted topic cannot be restored. Bringing the chat back starts a new topic from that moment. A topic cannot be deleted while a message from it may still be on its way to Bale.

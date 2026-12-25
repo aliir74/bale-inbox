@@ -373,12 +373,16 @@ class Bridge:
             self.store.tidy()
             self.sweeps.kick(0)
 
+    async def _read_clock(self) -> None:
+        ahead = await self.bale.session.clock()
+        if ahead is not None:
+            self.store.set_bale_clock(ahead + CLOCK_SPREAD)
+
     async def _sweep(self, _: int) -> float | None:
         """Compare the chat list with what is stored, to catch anything no push announced."""
         if not self.bale.online:
             return None
-        if clock := await self.bale.session.clock():
-            self.store.set_bale_clock(clock[0] - CLOCK_SPREAD, clock[1] + CLOCK_SPREAD)
+        await self._read_clock()
         baseline = self.store.baseline()
         through = max(int(self.store.get("swept") or 0), baseline)
         newest, before, seen, failed = through, -1, set(), False
@@ -418,7 +422,7 @@ class Bridge:
         if conversation:
             self.store.hear(conversation.id, dialog.date)
         if conversation and conversation.state == "enabled":
-            if dialog.date >= (self.store.doubt(conversation) or conversation.floor):
+            if dialog.date >= conversation.floor:
                 self._look_for(conversation, dialog.message_id, dialog.date)
             if dialog.date > conversation.since:
                 # The newest message can be a known one that the bridge sent itself. It says
@@ -451,10 +455,13 @@ class Bridge:
             return None
         if not conversation.dirty or not self.bale.online:
             return None
-        doubt = self.store.doubt(conversation)
-        floor = conversation.floor if doubt is None else doubt
+        if self.store.reopened(conversation_id):
+            await self._read_clock()
+            self.store.settle(conversation)
+            self.panels.kick(conversation_id)  # it shows the start
+            return 0.001  # look at the chat again and read from there
         announced = [date for date, _ in self._expected.get(conversation_id, {}).values()]
-        start = max(floor, min([conversation.since, *announced]) - OVERLAP)
+        start = max(conversation.floor, min([conversation.since, *announced]) - OVERLAP)
         try:
             # One more than the limit, to see whether it cuts off anything new.
             messages, truncated = await self.bale.messages_since(
@@ -464,22 +471,18 @@ class Bridge:
             return None
         except NoAnswer:
             return PAUSE
-        early = [message for message in messages if message.date < conversation.floor]
-        messages = messages[len(early) :]
         if len(messages) > self._catch_up:
-            truncated = not self.store.knows(conversation_id, messages[0].id)
-            messages = messages[1:]
-        elif early:
-            truncated = False
+            # Up to `since` everything was read. Something new can hide behind a later message,
+            # even a known one: that may be the owner's own, sent from here.
+            extra, *messages = messages
+            truncated = extra.date > conversation.since or not self.store.knows(
+                conversation_id, extra.id
+            )
         with self.store.transaction():
             stored = self.store.ingest(conversation, messages, self.bale.me, truncated=truncated)
             if truncated and stored:
                 limit = f"Only the newest {self._catch_up} messages are copied."
                 self.store.tell(conversation_id, f"{limit} Older ones stay on Bale.")
-            if stored is not None and any(m.content.kind != "service" for m in early):
-                text = "Messages from the moment you pressed Sync are only on Bale."
-                self.store.tell(conversation_id, text)
-                self.store.doubt_told(conversation_id)
         self.deliveries.kick(conversation_id)
         self._show_statuses()  # history may have confirmed a send
         delay = self._missing(conversation_id)

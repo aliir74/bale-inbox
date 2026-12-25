@@ -12,7 +12,7 @@ from .telegram import CAPTION_LIMIT, TEXT_LIMIT, utf16
 
 Buttons = list[list[dict[str, str]]]
 
-PANEL_VERSION = 2  # raise it when the panels change, so that chats already here get the new ones
+PANEL_VERSION = 3  # raise it when the panels change, so that chats already here get the new ones
 
 NAMES = {
     "photo": "photo",
@@ -76,6 +76,9 @@ def panel(conversation: Conversation, confirming: bool = False) -> tuple[Rich, B
     if conversation.state == "enabled":
         text = Rich("Synced. What you send in this topic goes to ").add(name, "bold")
         text.add(" on Bale right away.")
+        if conversation.hidden_before:  # synced again after Ignore
+            at = datetime.fromtimestamp(conversation.hidden_before / 1000)
+            text.add(f"\n\nMessages from before {at:%b %-d, %H:%M:%S} stay on Bale.")
         if conversation.read_done:
             at = datetime.fromtimestamp(conversation.read_done / 1000)
             text.add(f"\n\nMarked read on Bale up to {at:%b %-d, %H:%M}.")

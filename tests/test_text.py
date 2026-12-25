@@ -185,6 +185,22 @@ async def test_the_limit_is_mentioned_only_if_it_left_something_out(world):
     await eventually(lambda: world.telegram.chat("Omid") == [notice, "b", "c"])
 
 
+async def test_a_gap_behind_the_owners_answer_is_mentioned(world):
+    """The answer is known already, but what came before it was never read."""
+    world.options = {"catch_up": 2}
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    world.bale.push = False
+    await world.bale.write(SARA, SARA.id, "missed")
+    answer = world.telegram.send(topic, "an answer")
+    await eventually(lambda: world.telegram.reactions.get(answer) == "👍")
+    await world.bale.write(SARA, SARA.id, "one")
+    world.bale.push = True
+    await world.bale.write(SARA, SARA.id, "two")
+    notice = "Only the newest 2 messages are copied. Older ones stay on Bale."
+    await eventually(lambda: world.telegram.chat("Sara") == ["hello", notice, "one", "two"])
+
+
 async def test_messages_on_time_carry_no_time(world):
     await world.start()
     await world.sync(SARA, "Sara")

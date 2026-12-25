@@ -6,6 +6,7 @@ The fake Bale has its own clock. `world.later` lets time pass there after a pres
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import pytest
 from conftest import eventually
@@ -15,7 +16,6 @@ from bale_inbox.bale.models import PeerInfo
 from bale_inbox.store import Store
 
 SECRET = "the-secret-body"
-IN_DOUBT = "Messages from the moment you pressed Sync are only on Bale."
 
 
 async def stop_syncing(world, label: str = "Stop syncing") -> None:
@@ -43,8 +43,12 @@ async def lose_bale(world) -> None:
     await eventually(lambda: not world.user.online)
 
 
-def told(world) -> int:
-    return sum(m.text == IN_DOUBT for m in world.telegram.shown.values())
+def start(world) -> int:
+    """Where copying begins. The owner can read it above the buttons."""
+    begin = world.store.by_peer(SARA).hidden_before
+    text = f"Messages from before {datetime.fromtimestamp(begin / 1000):%b %-d, %H:%M:%S} stay on"
+    assert text in world.telegram.panel("Sara").text and not world.store.reopened(1)
+    return begin
 
 
 @pytest.mark.parametrize("label", ["Stop syncing", "Stop and delete topic"])
@@ -53,16 +57,16 @@ async def test_an_ignored_message_nobody_announced_stays_on_bale(world, label):
     await world.sync(SARA, "Sara")
     await stop_syncing(world, label)
     await lose_bale(world)
-    await world.bale.write(SARA, SARA.id, SECRET)
+    ignored = await world.bale.write(SARA, SARA.id, SECRET)
     await sync_again(world)
     world.later(3)
     world.bale.down = False
-    await eventually(lambda: told(world) == 1)
-    await world.bale.write(SARA, SARA.id, "welcome back")
+    fresh = await world.bale.write(SARA, SARA.id, "welcome back")
     await eventually(lambda: "welcome back" in world.telegram.chat("Sara"))
+    await eventually(lambda: ignored.date < start(world) <= fresh.date)
     await world.restart()
     await world.quiet()
-    assert SECRET not in world.telegram.everything() and told(world) == 1
+    assert SECRET not in world.telegram.everything()
 
 
 async def test_an_ignored_message_announced_after_the_press_stays_on_bale(world):
@@ -101,8 +105,7 @@ async def test_a_wrong_clock_reveals_and_loses_nothing(world, skew):
     await world.start()
     world.store.set("baseline", 0)  # the chat is new, whatever the clocks say
     await world.sync(SARA, "Sara")
-    low, high = world.store.bale_clock()
-    assert low < skew < high < low + 5000
+    assert skew < world.store.bale_clock() < skew + 4000
     await stop_syncing(world)
     await world.bale.write(SARA, SARA.id, SECRET, announce=False)
     await sync_again(world)
@@ -112,14 +115,47 @@ async def test_a_wrong_clock_reveals_and_loses_nothing(world, skew):
     assert SECRET not in world.telegram.everything()
 
 
-async def test_without_bales_clock_the_doubt_is_a_minute(world):
+@pytest.mark.parametrize("change", [4000, -4000])
+async def test_a_clock_that_changes_reveals_nothing(world, change):
+    """This Mac's clock is set right during an outage, before or after the press."""
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await stop_syncing(world)
+    await lose_bale(world)
+    if change > 0:
+        world.bale.skew += change
+    ignored = await world.bale.write(SARA, SARA.id, SECRET)
+    await sync_again(world)
+    if change < 0:
+        world.bale.skew += change
+    world.later(8)
+    world.bale.down = False
+    await world.bale.write(SARA, SARA.id, "about that", quote=ignored)
+    await eventually(lambda: "about that" in world.telegram.chat("Sara")[-1])
+    assert SECRET not in world.telegram.everything()
+
+
+async def test_the_clock_is_read_again_after_the_press(world):
+    """It changed since the last look, without a new connection."""
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await stop_syncing(world)
+    world.bale.skew += 10_000
+    ignored = await world.bale.write(SARA, SARA.id, SECRET, announce=False)
+    await sync_again(world)
+    await eventually(lambda: start(world) > ignored.date)
+    await world.quiet()
+    assert SECRET not in world.telegram.everything()
+
+
+async def test_without_bales_clock_the_start_is_a_minute_later(world):
     world.bale.dateless = True
     await world.start()
     await world.sync(SARA, "Sara")
     await stop_syncing(world)
     await world.bale.write(SARA, SARA.id, SECRET, announce=False)
     await sync_again(world)
-    await eventually(lambda: told(world) == 1)
+    await eventually(lambda: start(world) > world.bale.now() + 50_000)
     world.later(70)
     await world.bale.write(SARA, SARA.id, "new")
     await eventually(lambda: "new" in world.telegram.chat("Sara"))
@@ -139,24 +175,7 @@ async def test_an_announced_message_stays_on_bale_whatever_the_clocks_say(world)
     assert SECRET not in world.telegram.everything()
 
 
-async def test_a_message_in_doubt_does_not_count_for_the_limit(world):
-    world.options = {"catch_up": 2}
-    await world.start()
-    await world.sync(SARA, "Sara")
-    await stop_syncing(world)
-    await lose_bale(world)
-    for _ in range(3):
-        await world.bale.write(SARA, SARA.id, SECRET)
-    await sync_again(world)
-    world.later(3)
-    await world.bale.write(SARA, SARA.id, "one")
-    await world.bale.write(SARA, SARA.id, "two")
-    world.bale.down = False
-    await eventually(lambda: world.telegram.chat("Sara") == ["hello", IN_DOUBT, "one", "two"])
-
-
 async def test_messages_from_an_outage_after_the_press_arrive(world):
-    """More of them than one page of history, and the one in doubt is still mentioned."""
     await world.start()
     await world.sync(SARA, "Sara")
     await stop_syncing(world)
@@ -167,7 +186,7 @@ async def test_messages_from_an_outage_after_the_press_arrive(world):
     for number in range(25):
         await world.bale.write(SARA, SARA.id, f"n{number}")
     world.bale.down = False
-    wanted = ["hello", IN_DOUBT, *(f"n{number}" for number in range(25))]
+    wanted = ["hello", *(f"n{number}" for number in range(25))]
     await eventually(lambda: world.telegram.chat("Sara") == wanted)
 
 
@@ -189,14 +208,27 @@ async def test_the_start_survives_a_restart(world):
     await world.sync(SARA, "Sara")
     await stop_syncing(world)
     await lose_bale(world)
-    await world.bale.write(SARA, SARA.id, SECRET)
+    ignored = await world.bale.write(SARA, SARA.id, SECRET)
     await sync_again(world)
     await world.stop()
     world.bale.down = False
     await world.start()
-    await eventually(lambda: told(world) == 1)
+    await eventually(lambda: start(world) > ignored.date)
     await world.quiet()
     assert SECRET not in world.telegram.everything()
+
+
+async def test_a_press_counts_when_the_bridge_reads_it(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await stop_syncing(world)
+    panel = world.telegram.panel("Sara")
+    await world.stop()
+    world.telegram.press(panel, "Sync from now on")
+    between = await world.bale.write(SARA, SARA.id, "between")
+    await world.start()
+    await eventually(lambda: start(world) > between.date)
+    assert world.telegram.chat("Sara") == ["hello"]
 
 
 def test_a_no_drops_a_notice_that_was_not_shown(tmp_path):
