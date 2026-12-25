@@ -31,6 +31,7 @@ COMMANDS = [
     ("status", "Show the connection and the queues"),
     ("sync", "Sync this topic's chat"),
     ("ignore", "Stop syncing this topic's chat"),
+    ("delete", "Stop syncing and delete this topic"),
     ("read", "Mark this topic's chat read on Bale"),
     ("help", "Show how this works"),
 ]
@@ -132,6 +133,7 @@ async def _run(config: Config) -> None:
             catch_up=config.catch_up,
             sweep_seconds=config.sweep_seconds,
             excluded_users=config.excluded_users,
+            auto_sync_people=config.auto_sync_people,
         )
         work = asyncio.create_task(bridge.run())
         for number in (signal.SIGINT, signal.SIGTERM):

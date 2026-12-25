@@ -103,7 +103,7 @@ async def test_the_choice_can_change(world):
     await world.quiet()
     world.telegram.press(world.telegram.panel("Sara"), "Sync from now on")
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
-    await world.quiet()
+    world.later(3)
     await world.bale.write(SARA, SARA.id, "two")
     await eventually(lambda: world.telegram.chat("Sara") == ["one", "two"])
     assert SECRET not in world.telegram.everything()
@@ -121,6 +121,20 @@ async def test_ignore_then_sync_leaves_the_first_message_on_bale(world):
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
     await world.quiet()
     assert SECRET not in world.telegram.everything()
+
+
+async def test_a_message_that_history_shows_after_sync_arrives_soon(world):
+    await world.start()
+    await world.bale.write(SARA, SARA.id, "one")
+    await eventually(lambda: world.telegram.panel("Sara"))
+    second = await world.bale.write(SARA, SARA.id, "two", announce=False)
+    world.bale.hidden = {second.id}
+    await world.bale.announce(SARA, second)
+    await world.quiet(0.2)
+    world.telegram.press(world.telegram.panel("Sara"), "Sync")
+    await eventually(lambda: world.telegram.chat("Sara") == ["one"])
+    world.bale.hidden = set()
+    await eventually(lambda: world.telegram.chat("Sara") == ["one", "two"])
 
 
 async def test_a_deleted_list_is_sent_again(world):
@@ -184,7 +198,8 @@ async def test_opting_out_drops_what_is_still_queued(world):
     panel = world.telegram.panel("Sara")
     world.telegram.down = True
     await world.bale.write(SARA, SARA.id, SECRET)
-    await eventually(lambda: world.store.counts()["to_telegram"] == 1)
+    await eventually(lambda: "sendMessage" in world.telegram.missed)
+    assert world.store.counts()["to_telegram"] == 1
     world.store.ignore(world.store.by_topic(panel.topic).id)
     world.telegram.down = False
     await world.quiet()

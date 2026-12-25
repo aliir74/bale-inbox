@@ -31,6 +31,7 @@ async def ignore(world: World, name: str = "Sara") -> None:
 async def resync(world: World, name: str = "Sara") -> None:
     world.telegram.press(world.telegram.panel(name), "Sync from now on")
     await eventually(lambda: world.telegram.panel(name).text.startswith("Synced"))
+    world.later(3)
 
 
 def said(world: World) -> list[str]:
@@ -137,7 +138,7 @@ async def test_ignore_while_stopped_drops_a_waiting_delivery(world):
     topic = await world.sync(SARA, "Sara")
     world.telegram.down = True
     await world.bale.write(SARA, SARA.id, SECRET)
-    await eventually(lambda: world.store.counts()["to_telegram"] == 1)
+    await eventually(lambda: "sendMessage" in world.telegram.missed)
     await world.stop()
     world.telegram.down = False
     world.telegram.send(topic, "/ignore")
@@ -226,7 +227,6 @@ async def test_a_quote_does_not_reveal_an_ignored_message(world):
     await ignore(world)
     private = await world.bale.write(SARA, SARA.id, SECRET)
     await resync(world)
-    world.bale.clock += 10_000
     world._api._pacer.block(0.5)
     await world.bale.write(SARA, SARA.id, "about that", quote=private)
     assert SECRET not in str(await eventually(lambda: stored_texts(world)))

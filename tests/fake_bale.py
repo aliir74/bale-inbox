@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from dataclasses import dataclass, field
+from email.utils import formatdate
 
 from aiohttp import WSMsgType, web
 from pb import pb
@@ -60,7 +62,10 @@ class Stored:
 
 @dataclass
 class FakeBale:
-    clock: int = 0
+    clock: int = 0  # the date of the newest message
+    skew: int = 5000  # how far Bale's clock is ahead of the bridge's, in ms
+    past: int = 0  # date new messages this far back
+    dateless: bool = False  # the server does not tell its time
     chats: dict[Peer, list[Stored]] = field(default_factory=dict)
     sockets: set = field(default_factory=set)
     sends: list[tuple[Peer, int, int]] = field(default_factory=list)  # peer, chat type, id
@@ -85,8 +90,11 @@ class FakeBale:
     # ---- what happens on Bale ----
 
     def tick(self) -> int:
-        self.clock += 1000
+        self.clock = max(self.clock + 1, self.now() - self.past)
         return self.clock
+
+    def now(self) -> int:
+        return int(time.time() * 1000) + self.skew
 
     async def write(
         self, peer: Peer, sender: int, content: dict | str, quote: Stored | None = None,
@@ -160,6 +168,10 @@ class FakeBale:
         return web.Response(body=body) if body is not None else web.Response(status=404)
 
     async def _socket(self, request: web.Request) -> web.StreamResponse:
+        if "Upgrade" not in request.headers:  # a plain request is refused, with the time
+            assert not request.cookies, "the login is not needed here"
+            date = "" if self.dateless else formatdate(self.now() // 1000, usegmt=True)
+            return web.Response(status=400, headers={"Date": date})
         if self.unauthorized:
             return web.Response(status=401)
         if self.down:

@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 from .bale.client import new_message_id
 from .log import describe
-from .store import Store
+from .store import Conversation, Store
 from .telegram import DOWNLOAD_LIMIT
 
 log = logging.getLogger(__name__)
@@ -25,6 +25,7 @@ HELP = (
     "Inside a topic:\n"
     "/sync starts syncing\n"
     "/ignore stops it\n"
+    "/delete stops it and deletes the topic\n"
     "/read marks the chat read on Bale"
 )
 STALE = "This button is out of date."
@@ -179,12 +180,19 @@ class Intake:
         topic, message_id = _topic(message), message["message_id"]
         if name in ("start", "help"):
             return [Action("say", (HELP, topic, None))]
-        if name in ("status", "chats"):
-            return [Action("report" if name == "status" else "chats", (topic,))]
+        if name == "status":
+            return [Action("report", (topic,))]
+        if name == "chats":
+            self._store.set("list_page", 0)
+            return [Action("chats", (topic,))]
         conversation = self._store.by_topic(topic) if topic is not None else None
-        if name in ("sync", "ignore", "read"):
+        if name in ("sync", "ignore", "read", "delete"):
             if conversation is None:
                 return [Action("say", ("Use this command in a chat's topic.", topic, message_id))]
+            if name == "delete":  # a tap in the command menu sends it, so ask first
+                self._store.ask_delete(conversation.id, below=True)
+                moved = [Action("moved", (conversation.panel_id,))] if conversation.panel_id else []
+                return [*moved, Action("panel", (conversation.id,))]
             answer, actions = self._decide(conversation.id, name)
             return [*actions, Action("say", (answer, topic, message_id))]
         return self._reject(message, COMMAND)
@@ -217,6 +225,8 @@ class Intake:
         parts = str(query.get("data") or "").split(":")
         if len(parts) == 4 and parts[0] == "c":
             answer, actions = self._chat_button(message, int(parts[1]), parts[2], parts[3])
+        elif len(parts) == 2 and parts[0] == "l":
+            answer, actions = self._page_button(message, int(parts[1]))
         elif len(parts) == 3 and parts[0] == "o":
             answer, actions = self._message_button(message, int(parts[1]), parts[2])
         return [*actions, Action("answer", (query["id"], answer))]
@@ -226,7 +236,7 @@ class Intake:
     ) -> tuple[str, list[Action]]:
         """Valid only on the current panel or list, with the nonce of the current decision."""
         conversation = self._store.conversation(conversation_id)
-        if not conversation or verb not in ("sync", "ignore", "read"):
+        if not conversation or verb not in ("sync", "ignore", "read", "remove", "delete", "keep"):
             return STALE, []
         message_id = message["message_id"]
         on_panel = message_id == conversation.panel_id
@@ -245,8 +255,33 @@ class Intake:
             if on_panel:
                 self._store.renew_panel(conversation_id)
             return EXPIRED, refresh
+        if verb in ("remove", "delete", "keep"):
+            return self._delete_button(conversation, verb) if on_panel else (STALE, refresh)
         answer, actions = self._decide(conversation_id, verb)
         return answer, actions + (refresh if on_list else [])
+
+    def _page_button(self, message: dict[str, Any], page: int) -> tuple[str, list[Action]]:
+        """Turn the page of the chat list."""
+        if str(message["message_id"]) != self._store.get("list_id"):
+            return STALE, []
+        self._store.set("list_page", page)
+        return "" if message.get("date") else EXPIRED, [Action("refresh_chats")]
+
+    def _delete_button(self, conversation: Conversation, verb: str) -> tuple[str, list[Action]]:
+        panel = Action("panel", (conversation.id,))
+        if verb == "remove":
+            self._store.ask_delete(conversation.id)
+            return "", [panel]
+        if not self._store.confirming(conversation):
+            return STALE, [panel]
+        if verb == "keep":
+            self._store.keep_topic(conversation.id)
+            return "Nothing was deleted.", [panel]
+        if not self._store.delete_topic(conversation.id):
+            return "A message is still on its way to Bale. Try again in a minute.", []
+        return "Deleting this topic. The chat stays on Bale.", [
+            Action("delete_topic", (conversation.topic_id,))
+        ]
 
     def _message_button(
         self, message: dict[str, Any], outbox_id: int, verb: str

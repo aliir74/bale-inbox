@@ -24,6 +24,7 @@ class Config:
     bot_token: str
     owner: int
     excluded_users: frozenset[int] = frozenset()
+    auto_sync_people: bool = False
     catch_up: int = 500
     sweep_seconds: int = 300
     log_level: str = "INFO"
@@ -63,11 +64,15 @@ def load(directory: Path) -> Config:
     excluded = (values.get("BALE_EXCLUDED_USER_IDS") or "").replace(",", " ").split()
     if not all(item.isdigit() for item in excluded):
         raise ConfigError("BALE_EXCLUDED_USER_IDS must be numbers separated by commas.")
+    auto = (values.get("AUTO_SYNC_PEOPLE") or "no").strip().lower()
+    if auto not in ("yes", "no"):
+        raise ConfigError("AUTO_SYNC_PEOPLE must be yes or no.")
     return Config(
         home=directory,
         bot_token=token,
         owner=number("TELEGRAM_OWNER_ID"),
         excluded_users=frozenset(map(int, excluded)),
+        auto_sync_people=auto == "yes",
         catch_up=number("CATCH_UP_LIMIT", 500),
         sweep_seconds=number("SWEEP_SECONDS", 300, least=60),
         log_level=(values.get("LOG_LEVEL") or "INFO").strip().upper(),

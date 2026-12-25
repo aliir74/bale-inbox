@@ -204,6 +204,7 @@ async def test_refused_login_is_reported_once(world):
     world.bale.unauthorized = True
     await world.start(wait=False)
     find = lambda: [m for m in world.telegram.shown.values() if "refused the saved login" in m.text]  # noqa: E731
+    world.telegram.fail_after = 0  # Telegram loses the first try
     await eventually(find)
     await world.quiet()
     assert len(find()) == 1

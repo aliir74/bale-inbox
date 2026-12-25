@@ -34,6 +34,10 @@ class TopicGone(TelegramError):
     """The topic no longer exists, so nothing was shown in it."""
 
 
+class Misfiled(TopicGone):
+    """Telegram took a message for this topic but filed it elsewhere. It was removed again."""
+
+
 class Withdrawn(Exception):
     """The message was no longer wanted when its turn came. Nothing was sent."""
 
@@ -242,7 +246,7 @@ class Telegram:
         if topic is not None and message.get("message_thread_id") != topic:
             # Never leave one chat's message in another chat's topic, or outside all of them.
             await self.delete(message["message_id"])
-            raise TopicGone(400, "message landed in another topic")
+            raise Misfiled(400, "message landed in another topic")
         return message["message_id"]
 
     async def edit_text(
@@ -296,6 +300,10 @@ class Telegram:
     async def create_topic(self, name: str) -> int:
         topic = await self.call("createForumTopic", {"chat_id": self.owner, "name": name})
         return topic["message_thread_id"]
+
+    async def delete_topic(self, topic: int) -> None:
+        """Delete a topic with everything in it."""
+        await self.call("deleteForumTopic", {"chat_id": self.owner, "message_thread_id": topic})
 
     async def download(self, file_id: str, path: Path) -> None:
         info = await self.call("getFile", {"file_id": file_id})

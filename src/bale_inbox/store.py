@@ -343,15 +343,19 @@ class Store:
         assert conversation
         return conversation
 
-    def classify(self, conversation_id: int, info: PeerInfo) -> None:
-        self._run(
-            "UPDATE conversations SET state = ?, title = ?, chat_type = ?"
-            " WHERE id = ? AND state = 'new'",
-            "excluded" if info.excluded else "pending",
-            "" if info.excluded else info.title,
-            info.chat_type,
-            conversation_id,
-        )
+    def classify(self, conversation_id: int, info: PeerInfo, *, enable: bool = False) -> None:
+        """Leave the chat out, or ask the owner. `enable` is the owner's yes in the settings."""
+        with self.transaction():
+            classified = self._run(
+                "UPDATE conversations SET state = ?, title = ?, chat_type = ?"
+                " WHERE id = ? AND state = 'new'",
+                "excluded" if info.excluded else "pending",
+                "" if info.excluded else info.title,
+                info.chat_type,
+                conversation_id,
+            )
+            if classified and enable and not info.excluded:
+                self.enable(conversation_id)
 
     def set_topic(self, conversation_id: int, topic_id: int) -> None:
         self._run("UPDATE conversations SET topic_id = ? WHERE id = ?", topic_id, conversation_id)
@@ -371,13 +375,16 @@ class Store:
                     conversation_id,
                 )
 
-    def set_panel(self, conversation_id: int, topic_id: int, panel_id: int, shown: int) -> None:
+    def set_panel(self, seen: Conversation, panel_id: int) -> None:
+        """This message shows `seen`. Void if the panel was moved in the meantime."""
         self._run(
-            "UPDATE conversations SET panel_id = ?, panel_shown = ? WHERE id = ? AND topic_id = ?",
+            "UPDATE conversations SET panel_id = ?, panel_shown = ?"
+            " WHERE id = ? AND topic_id = ? AND panel_id IS ?",
             panel_id,
-            shown,
-            conversation_id,
-            topic_id,
+            seen.panel_rev,
+            seen.id,
+            seen.topic_id,
+            seen.panel_id,
         )
 
     def renew_panel(self, conversation_id: int) -> None:
@@ -388,6 +395,87 @@ class Store:
             conversation_id,
         )
 
+    def redraw_panels(self, version: int) -> None:
+        """Show every panel again after an update of the bridge changed how panels look."""
+        with self.transaction():
+            if self.get("panels") != str(version):
+                self._run("UPDATE conversations SET panel_rev = panel_rev + 1")
+                self.set("panels", version)
+
+    def ask_delete(self, conversation_id: int, *, below: bool = False) -> None:
+        """Turn the panel into the question whether to delete the topic.
+
+        `below` moves the panel to the end of the topic. The question is tied to the nonce, so
+        any decision made meanwhile withdraws it.
+        """
+        with self.transaction():
+            if below:
+                self.renew_panel(conversation_id)
+            conversation = self.conversation(conversation_id)
+            assert conversation
+            self.set(f"confirm:{conversation_id}", conversation.nonce)
+            self._redraw(conversation_id)
+
+    def confirming(self, conversation: Conversation) -> bool:
+        """The panel asks whether to delete the topic."""
+        return self.get(f"confirm:{conversation.id}") == conversation.nonce
+
+    def keep_topic(self, conversation_id: int) -> None:
+        with self.transaction():
+            self._run("DELETE FROM meta WHERE key = ?", f"confirm:{conversation_id}")
+            self._redraw(conversation_id)
+
+    def _redraw(self, conversation_id: int) -> None:
+        self._run(
+            "UPDATE conversations SET panel_rev = panel_rev + 1 WHERE id = ?", conversation_id
+        )
+
+    def delete_topic(self, conversation_id: int) -> bool:
+        """Opt out and give the topic up. The chat never points at it again.
+
+        False while a message may be on its way to Bale: the topic is where the owner learns
+        whether it arrived.
+        """
+        with self.transaction():
+            conversation = self.conversation(conversation_id)
+            assert conversation and conversation.topic_id
+            if self._one(
+                "SELECT 1 FROM outbox WHERE conversation_id = ? AND state IN ('sending', 'uncertain')",
+                conversation_id,
+            ):
+                return False
+            self.ignore(conversation_id)
+            self.forget_topic(conversation_id, conversation.topic_id)
+            self._run("DELETE FROM meta WHERE key = ?", f"confirm:{conversation_id}")
+            self.set(f"delete_topic:{conversation.topic_id}", 1)
+            self.set(f"title:{conversation.topic_id}", conversation.title)
+            # There is no place left to show the state of a message from this topic.
+            self._run(
+                "UPDATE outbox SET shown = show, note_id = NULL WHERE topic_id = ?",
+                conversation.topic_id,
+            )
+            return True
+
+    def topics_to_delete(self) -> list[int]:
+        rows = self._all("SELECT key FROM meta WHERE key GLOB 'delete_topic:*'")
+        return [int(row["key"].split(":")[1]) for row in rows]
+
+    def refuse_deletion(self, topic_id: int) -> None:
+        """Telegram keeps the topic. The entry stays until the owner has been told."""
+        self.set(f"delete_topic:{topic_id}", "refused")
+
+    def deletion_refused(self, topic_id: int) -> bool:
+        return self.get(f"delete_topic:{topic_id}") == "refused"
+
+    def title_before(self, topic_id: int) -> str:
+        """The name of the chat that gave this topic up."""
+        return self.get(f"title:{topic_id}") or ""
+
+    def topic_deleted(self, topic_id: int) -> None:
+        self._run(
+            "DELETE FROM meta WHERE key IN (?, ?)", f"delete_topic:{topic_id}", f"title:{topic_id}"
+        )
+
     def enable(self, conversation_id: int) -> bool:
         """Opt in. The first yes catches up on waiting messages; a yes after Ignore does not."""
         with self.transaction():
@@ -395,9 +483,11 @@ class Store:
             if not conversation or conversation.state not in ("pending", "ignored"):
                 return False
             if conversation.state == "ignored":
-                # Bale's clock may be ahead of this one, so also start after everything that
-                # was announced while the chat was ignored.
-                start = max(now_ms(), conversation.heard + 1)
+                # Only a guess, from the last look at Bale's clock. Nothing is copied until `settle`
+                # has corrected it with a fresh one.
+                now = now_ms()
+                start = max(now + self.bale_clock(), conversation.heard + 1)
+                self.set(f"reopened:{conversation_id}", f"{now} {conversation.heard}")
                 self._run(
                     "UPDATE conversations SET since = ?, floor = ?, hidden_before = ?, trim_own = 0"
                     " WHERE id = ?",
@@ -413,6 +503,52 @@ class Store:
                 conversation_id,
             )
             return True
+
+    def set_bale_clock(self, ahead: int) -> None:
+        self.set("bale_ahead", ahead)
+
+    def bale_clock(self) -> int:
+        """How far Bale's clock was ahead of this one at most, in ms, at the last look."""
+        return int(self.get("bale_ahead") or 0)
+
+    def reopened(self, conversation_id: int) -> bool:
+        """The chat is synced again after Ignore, and nothing is copied before `settle`."""
+        return self.get(f"reopened:{conversation_id}") is not None
+
+    def settle(self, seen: Conversation, ahead: int) -> None:
+        """Start a chat that is synced again where every message is newer than that decision.
+
+        `ahead` is how far Bale's clock is ahead of this one at most, read after the decision.
+        The first guess counts too: this clock may have been set right in the meantime.
+        """
+        with self.transaction():
+            current, value = self.conversation(seen.id), self.get(f"reopened:{seen.id}")
+            if not current or not value or current.epoch != seen.epoch:
+                return  # the owner decided again
+            pressed, heard = map(int, value.split())
+            start = max(current.floor, pressed + ahead, heard + 1)
+            self._run(
+                "UPDATE conversations SET since = ?, floor = ?, hidden_before = ? WHERE id = ?",
+                start,
+                start,
+                start,
+                seen.id,
+            )
+            self._run("DELETE FROM meta WHERE key = ?", f"reopened:{seen.id}")
+            self._redraw(seen.id)
+
+    def tell(self, conversation_id: int, text: str) -> None:
+        """Keep a notice for the chat's topic until Telegram has it."""
+        lines = (self.notice(conversation_id) or "").splitlines()
+        if text not in lines:
+            self.set(f"notice:{conversation_id}", "\n".join([*lines, text]))
+
+    def notice(self, conversation_id: int) -> str | None:
+        return self.get(f"notice:{conversation_id}")
+
+    def told(self, conversation_id: int, text: str) -> None:
+        """Telegram has this notice. One that grew in the meantime stays."""
+        self._run("DELETE FROM meta WHERE key = ? AND value = ?", f"notice:{conversation_id}", text)
 
     def ignore(self, conversation_id: int) -> bool:
         """Opt out. Anything not delivered yet, in either direction, is dropped."""
@@ -436,6 +572,11 @@ class Store:
                 state,
                 _nonce(),
                 conversation_id,
+            )
+            self._run(
+                "DELETE FROM meta WHERE key IN (?, ?)",
+                f"notice:{conversation_id}",
+                f"reopened:{conversation_id}",
             )
             self._run(
                 "UPDATE messages SET state = 'skipped', payload = NULL"
@@ -471,7 +612,7 @@ class Store:
         )
 
     def want_read(self, conversation_id: int) -> bool:
-        """Ask to mark the chat read, up to the newest message the owner can see here.
+        """Ask to mark the chat read, up to the newest message in its current topic.
 
         Never past a message that is not shown yet. `since` is as far as history was read, so
         an own message sent after that point proves nothing about what came before it.
@@ -480,7 +621,9 @@ class Store:
             "SELECT MAX(m.date) AS date FROM messages m JOIN conversations c"
             " ON c.id = m.conversation_id WHERE c.id = ? AND m.state = 'delivered'"
             " AND m.date <= c.since AND m.date < COALESCE((SELECT MIN(date) FROM messages"
-            " WHERE conversation_id = c.id AND state = 'queued'), m.date + 1)",
+            " WHERE conversation_id = c.id AND state = 'queued'), m.date + 1)"
+            " AND EXISTS (SELECT 1 FROM links l WHERE l.conversation_id = c.id"
+            " AND l.bale_id = m.bale_id AND l.topic_id = c.topic_id)",
             conversation_id,
         )
         if not row or not row["date"]:
@@ -924,7 +1067,8 @@ class Store:
         return [
             r[0]
             for r in self._all(
-                "SELECT DISTINCT conversation_id FROM messages WHERE state = 'queued'"
+                "SELECT conversation_id FROM messages WHERE state = 'queued'"
+                " UNION SELECT CAST(SUBSTR(key, 8) AS INTEGER) FROM meta WHERE key GLOB 'notice:*'"
             )
         ]
 
