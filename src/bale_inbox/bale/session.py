@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import aiohttp
@@ -71,6 +73,26 @@ class BaleSession(AiohttpSession):
             self.ws_url, headers=self._build_headers(token), origin="https://web.bale.ai"
         )
         self._running = True
+
+    async def clock(self) -> tuple[int, int] | None:
+        """How far Bale's clock is ahead of this one in ms, at least and at most.
+
+        The WebSocket carries no time, but the same server dates its answer to a plain request.
+        This request needs no login and does not carry one.
+        """
+        if self.session is None or self.session.closed:
+            return None
+        url = self.ws_url.replace("ws", "http", 1)
+        asked = time.time()
+        try:
+            limit = aiohttp.ClientTimeout(total=10)
+            async with self.session.get(url, timeout=limit, allow_redirects=False) as answer:
+                answered = time.time()
+                date = parsedate_to_datetime(answer.headers["Date"]).timestamp()
+        except (aiohttp.ClientError, OSError, TimeoutError, KeyError, ValueError):
+            return None
+        # The date has whole seconds and was written at some point between the two moments.
+        return int((date - answered) * 1000), int((date + 1 - asked) * 1000) + 1
 
     async def listen(self) -> None:
         """Read frames until the connection ends."""

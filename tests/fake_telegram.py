@@ -49,6 +49,7 @@ class FakeTelegram:
     gates: list[tuple[str, asyncio.Event]] = field(default_factory=list)  # calls that must wait
     proxy_error: int | None = None  # a server in between refuses one upload with an HTML page
     calls: list[str] = field(default_factory=list)
+    missed: list[str] = field(default_factory=list)  # calls while the server was down
     next_id: int = 100
     next_update: int = 5000
 
@@ -170,6 +171,7 @@ class FakeTelegram:
                     except ValueError:
                         params[key] = value
         if self.down:
+            self.missed.append(method)
             return web.json_response({"ok": False, "error_code": 502, "description": "Bad Gateway"})
         if gate := next((gate for gate in self.gates if gate[0] == method), None):
             self.gates.remove(gate)

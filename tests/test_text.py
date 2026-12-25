@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from conftest import eventually
-from fake_bale import FAMILY, ME, OMID, SARA
+from fake_bale import FAMILY, ME, OMID, SARA, document
 
 from bale_inbox import bridge
 
@@ -148,6 +148,41 @@ async def test_a_first_catch_up_makes_one_sound(world):
     await eventually(lambda: world.telegram.chat("Sara") == ["one", "two", "three"])
     copies = [m for m in world.telegram.shown.values() if m.text in ("one", "two", "three")]
     assert [m.silent for m in copies] == [True, True, False]
+
+
+async def test_a_long_message_makes_one_sound(world):
+    await world.start()
+    long = "word " * 1200
+    world.bale.files[7] = b"a file"
+    await world.bale.write(SARA, SARA.id, "first")
+    await world.bale.write(SARA, SARA.id, long)
+    await eventually(lambda: world.telegram.panel("Sara"))
+    world.telegram.press(world.telegram.panel("Sara"), "Sync")
+    await eventually(lambda: len(world.telegram.chat("Sara")) == 3)
+    await world.bale.write(SARA, SARA.id, document(7, "a.txt", "text/plain", 6, None, long[:2000]))
+    await eventually(lambda: len(world.telegram.chat("Sara")) == 5)
+    copies = [
+        m for m in world.telegram.shown.values()
+        if m.kind != "text" or m.text.startswith(("first", "word"))
+    ]  # fmt: skip
+    assert [m.silent for m in copies] == [True, False, True, False, True]
+
+
+async def test_the_limit_is_mentioned_only_if_it_left_something_out(world):
+    world.options = {"catch_up": 2}
+    await world.start()
+    await world.sync(SARA, "Sara", "one")
+    for text in ("two", "three", "four", "five"):
+        await world.bale.write(SARA, SARA.id, text)
+        await eventually(lambda text=text: world.telegram.chat("Sara")[-1] == text)
+    assert world.telegram.chat("Sara") == ["one", "two", "three", "four", "five"]
+    await world.bale.write(OMID, OMID.id, "a")
+    await world.bale.write(OMID, OMID.id, "b")
+    await world.bale.write(OMID, OMID.id, "c")
+    await eventually(lambda: world.telegram.panel("Omid"))
+    world.telegram.press(world.telegram.panel("Omid"), "Sync")
+    notice = "Only the newest 2 messages are copied. Older ones stay on Bale."
+    await eventually(lambda: world.telegram.chat("Omid") == [notice, "b", "c"])
 
 
 async def test_messages_on_time_carry_no_time(world):

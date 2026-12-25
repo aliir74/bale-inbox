@@ -97,7 +97,7 @@ async def test_a_deleted_chat_comes_back_from_the_list(world):
     await eventually(lambda: world.store.get("list_id") == str(chats_list(world).id))
     world.telegram.press(chats_list(world), "Sync: Sara")
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
-    await world.quiet()
+    world.later(3)
     await world.bale.write(SARA, SARA.id, "welcome back")
     await eventually(lambda: world.telegram.chat("Sara") == ["welcome back"])
     assert world.telegram.topic("Sara") != old
@@ -181,6 +181,19 @@ async def test_a_refusal_is_told_even_if_telegram_loses_the_first_try(world):
     assert not any("deleted" in answer for answer in world.telegram.answers)
 
 
+async def test_a_refusal_that_cannot_be_shown_in_the_topic_is_told_outside(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    world.telegram.refuse_delete = True
+    await ask(world, "Sara")
+    world.telegram.misfile = 1
+    world.telegram.press(world.telegram.panel("Sara"), "Delete topic")
+    text = "Telegram did not delete the topic of Sara. Delete it yourself. It is not synced."
+    find = lambda: [m.topic for m in world.telegram.shown.values() if m.text == text]  # noqa: E731
+    await eventually(lambda: find() == [None])
+    await eventually(lambda: world.store.topics_to_delete() == [])
+
+
 async def test_the_question_keeps_its_buttons_during_another_change(world):
     """The answer to an older edit arrives after /delete moved the buttons."""
     await world.start()
@@ -213,6 +226,7 @@ async def test_a_new_topic_has_nothing_to_mark_read(world):
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
     world.telegram.send(world.telegram.topic("Sara"), "/read")
     await eventually(lambda: "There is nothing to mark as read." in world.telegram.everything())
+    world.later(3)
     fresh = await world.bale.write(SARA, SARA.id, "fresh")
     await eventually(lambda: "fresh" in world.telegram.chat("Sara"))
     world.telegram.send(world.telegram.topic("Sara"), "/read")

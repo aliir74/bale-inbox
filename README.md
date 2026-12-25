@@ -91,7 +91,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Stickers, polls and other special types are announced but not copied, and cannot be sent.
 - The first Sync and a long outage copy at most `CATCH_UP_LIMIT` messages for each chat. The topic says when older ones were left out.
 - Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale, also when a later message quotes them.
-- If you press Sync on an ignored chat while Bale is unreachable, messages from within a minute after the press stay on Bale, because the two clocks cannot tell them from ignored ones. The topic says so.
+- After Sync on an ignored chat, messages from about two seconds around the press stay on Bale, because nothing shows on which side of the press they were written. The topic says so. If Bale's server does not tell its time, the two seconds become a minute.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
 - A deleted topic cannot be restored. Bringing the chat back starts a new topic from that moment. A topic cannot be deleted while a message from it may still be on its way to Bale.

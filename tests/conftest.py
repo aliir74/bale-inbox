@@ -47,7 +47,7 @@ class World:
         await self._bale_server.start_server()
         await self._telegram_server.start_server()
         self.bale.url = str(self._bale_server.make_url("")).rstrip("/")
-        self.bale.clock = int(time.time() * 1000) - 3_600_000  # old chats predate the bridge
+        self.bale.past = 3_600_000  # old chats predate the bridge
 
     async def start(self, wait: bool = True) -> None:
         """Launch the bridge, as launchd would. State comes from disk only."""
@@ -68,7 +68,7 @@ class World:
         self._task = asyncio.create_task(self.bridge.run())
         if wait:
             await eventually(lambda: self.user.online and self.store.get("swept"))
-        self.bale.clock = max(self.bale.clock, int(time.time() * 1000) + 5000)
+        self.bale.past = 0
 
     async def stop(self) -> None:
         """End the process. Nothing is flushed or finished on the way out."""
@@ -98,6 +98,10 @@ class World:
         await eventually(lambda: any(first in line for line in self.telegram.chat(name)))
         await eventually(lambda: self.telegram.panel(name).text.startswith("Synced"))
         return self.telegram.topic(name)
+
+    def later(self, seconds: float) -> None:
+        """Let time pass on Bale, for its next messages."""
+        self.bale.clock = max(self.bale.clock, self.bale.now()) + int(seconds * 1000)
 
     async def quiet(self, seconds: float = 0.4) -> None:
         """Give something that must not happen the time to happen."""

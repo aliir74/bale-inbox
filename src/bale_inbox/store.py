@@ -23,6 +23,7 @@ from typing import Any
 from .bale.models import BaleMessage, Content, Media, Peer, PeerInfo, Quote
 
 SCHEMA_VERSION = 1
+UNKNOWN_CLOCK = 60_000  # assumed difference between the clocks until Bale's was read
 
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -448,6 +449,7 @@ class Store:
             self.forget_topic(conversation_id, conversation.topic_id)
             self._run("DELETE FROM meta WHERE key = ?", f"confirm:{conversation_id}")
             self.set(f"delete_topic:{conversation.topic_id}", 1)
+            self.set(f"title:{conversation.topic_id}", conversation.title)
             # There is no place left to show the state of a message from this topic.
             self._run(
                 "UPDATE outbox SET shown = show, note_id = NULL WHERE topic_id = ?",
@@ -466,8 +468,14 @@ class Store:
     def deletion_refused(self, topic_id: int) -> bool:
         return self.get(f"delete_topic:{topic_id}") == "refused"
 
+    def title_before(self, topic_id: int) -> str:
+        """The name of the chat that gave this topic up."""
+        return self.get(f"title:{topic_id}") or ""
+
     def topic_deleted(self, topic_id: int) -> None:
-        self._run("DELETE FROM meta WHERE key = ?", f"delete_topic:{topic_id}")
+        self._run(
+            "DELETE FROM meta WHERE key IN (?, ?)", f"delete_topic:{topic_id}", f"title:{topic_id}"
+        )
 
     def enable(self, conversation_id: int) -> bool:
         """Opt in. The first yes catches up on waiting messages; a yes after Ignore does not."""
@@ -476,11 +484,12 @@ class Store:
             if not conversation or conversation.state not in ("pending", "ignored"):
                 return False
             if conversation.state == "ignored":
-                # Only a first guess, because Bale's clock can differ from this one. Bale's
-                # history settles it in `start_at`, before anything is copied.
-                now = now_ms()
-                start = max(now, conversation.heard + 1)
-                self.set(f"reopened:{conversation_id}", f"{now} {conversation.heard}")
+                # Bale dates messages with its own clock, and that is known only within limits.
+                # So start where every message is surely newer than this decision.
+                low, high = self.bale_clock()
+                now, unheard = now_ms(), conversation.heard + 1
+                start = max(now + high, unheard)
+                self.set(f"doubt:{conversation_id}", f"{max(now + low, unheard)} {start}")
                 self._run(
                     "UPDATE conversations SET since = ?, floor = ?, hidden_before = ?, trim_own = 0"
                     " WHERE id = ?",
@@ -497,32 +506,27 @@ class Store:
             )
             return True
 
-    def reopened(self, conversation_id: int) -> tuple[int, int] | None:
-        """Set while a chat that is synced again after Ignore has no settled start.
+    def set_bale_clock(self, low: int, high: int) -> None:
+        self.set("clock", f"{low} {high}")
 
-        When the owner pressed Sync, by this clock, and the newest Bale date heard before that.
+    def bale_clock(self) -> tuple[int, int]:
+        """How far Bale's clock is ahead of this one, at least and at most."""
+        low, high = (self.get("clock") or f"{-UNKNOWN_CLOCK} {UNKNOWN_CLOCK}").split()
+        return int(low), int(high)
+
+    def doubt(self, conversation: Conversation) -> int | None:
+        """Messages between this date and the chat's start stay on Bale, and the owner is told.
+
+        They can be from just before or just after the decision to sync an ignored chat again.
         """
-        value = self.get(f"reopened:{conversation_id}")
-        if value is None:
-            return None
-        pressed, heard = value.split()
-        return int(pressed), int(heard)
+        if value := self.get(f"doubt:{conversation.id}"):
+            begin, start = map(int, value.split())
+            if begin < start == conversation.floor:
+                return begin
+        return None
 
-    def start_at(self, seen: Conversation, start: int) -> bool:
-        """Copy only messages from this Bale date on. False if the owner decided again."""
-        with self.transaction():
-            current = self.conversation(seen.id)
-            if not current or current.state != "enabled" or current.epoch != seen.epoch:
-                return False
-            self._run(
-                "UPDATE conversations SET since = ?, floor = ?, hidden_before = ? WHERE id = ?",
-                start,
-                start,
-                start,
-                seen.id,
-            )
-            self._run("DELETE FROM meta WHERE key = ?", f"reopened:{seen.id}")
-            return True
+    def doubt_told(self, conversation_id: int) -> None:
+        self._run("DELETE FROM meta WHERE key = ?", f"doubt:{conversation_id}")
 
     def tell(self, conversation_id: int, text: str) -> None:
         """Keep a notice for the chat's topic until Telegram has it."""
@@ -563,7 +567,7 @@ class Store:
             self._run(
                 "DELETE FROM meta WHERE key IN (?, ?)",
                 f"notice:{conversation_id}",
-                f"reopened:{conversation_id}",
+                f"doubt:{conversation_id}",
             )
             self._run(
                 "UPDATE messages SET state = 'skipped', payload = NULL"
