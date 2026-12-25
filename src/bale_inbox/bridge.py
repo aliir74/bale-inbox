@@ -777,6 +777,10 @@ class Bridge:
             )  # fmt: skip
 
         kind = media.kind
+        if kind == "sticker":
+            mime = "image/webp"  # Telegram also takes a PNG under this name
+            if caption.text:
+                kind = "photo"  # a sticker cannot say who sent it or what it answers
         if kind == "photo" and path.stat().st_size > PHOTO_LIMIT:
             kind = "file"
         try:
@@ -1002,7 +1006,14 @@ class Bridge:
 
 
 _UNSAFE = re.compile(r'[\x00-\x1f/\\:"]+')
-_EXTENSIONS = {"photo": "jpg", "video": "mp4", "gif": "mp4", "voice": "ogg", "audio": "mp3"}
+_EXTENSIONS = {
+    "photo": "jpg",
+    "video": "mp4",
+    "gif": "mp4",
+    "voice": "ogg",
+    "audio": "mp3",
+    "sticker": "webp",
+}
 
 
 def _file_name(media: Media) -> str:

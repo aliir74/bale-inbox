@@ -20,6 +20,7 @@ NAMES = {
     "voice": "voice message",
     "gif": "GIF",
     "audio": "audio file",
+    "sticker": "sticker",
     "file": "file",
 }
 

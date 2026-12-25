@@ -152,10 +152,42 @@ async def test_opting_out_during_a_download_shows_nothing(world):
     assert not list((world.dir / "media").iterdir())
 
 
-async def test_unknown_content_is_announced(world):
+def sticker(large: int, small: int = 0) -> dict:
+    """Bale's sticker content, as seen in live messages."""
+
+    def image(file_id: int, side: int) -> dict:
+        return {1: {1: file_id, 2: 9, 3: {1: 1}}, 2: side, 3: side, 4: len(body("in"))}
+
+    return {12: {1: {1: 5}, 3: image(large, 512), 4: image(small, 256), 5: {1: 6}}}
+
+
+@pytest.mark.parametrize("content", [sticker(7, 8), sticker(0, 7)])
+async def test_sticker_arrives_as_a_sticker(world, content):
     await world.start()
     await world.sync(SARA, "Sara")
-    await world.bale.write(SARA, SARA.id, {12: {1: 5}})
+    world.bale.files[7] = body("in")
+    await world.bale.write(SARA, SARA.id, content)
+    await world.bale.write(SARA, SARA.id, "after")
+    await eventually(lambda: "after" in world.telegram.chat("Sara"))
+    shown, after = copies(world, "Sara")
+    assert (shown.kind, shown.file, shown.text) == ("sticker", body("in"), "")
+    assert shown.file_name == "sticker.webp"
+    assert after.text == "after"
+
+
+async def test_group_sticker_keeps_the_sender(world):
+    await world.start()
+    await world.sync(FAMILY, "Family")
+    world.bale.files[7] = body("in")
+    await world.bale.write(FAMILY, OMID.id, sticker(7))
+    await eventually(lambda: "<photo> Omid" in [t.strip() for t in world.telegram.chat("Family")])
+
+
+@pytest.mark.parametrize("content", [{12: {1: 5}}, {99: {1: 5}}])
+async def test_unknown_content_is_announced(world, content):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await world.bale.write(SARA, SARA.id, content)
     await eventually(lambda: "can only be seen in Bale" in world.telegram.chat("Sara")[-1])
 
 

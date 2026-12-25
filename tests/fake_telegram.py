@@ -256,6 +256,7 @@ class FakeTelegram:
         kind = method.removeprefix("send").lower().replace("message", "text")
         if kind in self.refuse_kinds:
             raise ValueError("PHOTO_INVALID_DIMENSIONS")
+        assert kind != "sticker" or not params.get("caption"), "Telegram drops a sticker's caption"
         body = params.get("text") if kind == "text" else params.get("caption", "")
         if kind == "text":
             assert body and body.strip(), "Telegram refuses empty text"

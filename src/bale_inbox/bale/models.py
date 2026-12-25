@@ -23,7 +23,7 @@ class Peer(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class Media:
-    kind: str  # photo, video, voice, gif, audio or file
+    kind: str  # photo, video, voice, gif, audio, sticker or file
     file_id: int
     access_hash: int
     size: int = 0
@@ -110,12 +110,24 @@ def parse_content(message: Message | None) -> Content:
             mime=document.loose_text(5),
         )
         return Content("media", caption.text(1) if caption else "", media)
+    if (sticker := message.sub(12)) and (media := _sticker(sticker)):
+        return Content("media", "", media)
     if template := message.sub(13):  # a bot's message with buttons, seen in groups
         return parse_content(template.sub(1))
     if message.has(11):
         return Content("service")
     others = [n for n in message.numbers if n != 5]
     return Content("unsupported" if others else "empty")
+
+
+def _sticker(message: Message) -> Media | None:
+    """aiobale does not know stickers. These numbers were read from live messages."""
+    for number in (3, 4):  # the image in 512 and in 256 pixels, as WebP or PNG
+        image = message.sub(number)
+        file = image.sub(1) if image else None
+        if image and file and file.int(1):
+            return Media("sticker", file.int(1), file.int(2), image.loose_int(4))
+    return None
 
 
 def parse_message(message: Message) -> BaleMessage:
