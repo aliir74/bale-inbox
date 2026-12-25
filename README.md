@@ -5,7 +5,7 @@
 
 Bale Inbox is a self-hosted bridge for reading and replying to Bale conversations in a private Telegram bot chat.
 
-**Status** · First working version. The tests run offline against fake Bale and Telegram servers. It has not run against the live services yet, see [Not verified live](#not-verified-live).
+**Status** · First working version. It copies from Bale to Telegram with real accounts. Sending from Telegram to Bale is tested only offline so far, see [Not verified live](#not-verified-live).
 
 ## How it works
 
@@ -113,17 +113,18 @@ The tests need no account and no token. They run the whole bridge against a fake
 
 ### Not verified live
 
-These points come from aiobale's source and Telegram's documentation, and need a check with real accounts:
+Checked with real accounts: login and connections of up to two hours from outside Iran, the order and paging of Bale's history and chat list, reading forwarded messages, topics, buttons, read marks, and deleting a topic.
+
+These points come from aiobale's source and Telegram's documentation, and still need a check:
 
 - Whether Bale ignores a second message with an id it already has. The bridge does not rely on it, but it would make retries safer.
-- The order and paging of Bale's history and chat list, and which update announces your own messages from another device.
+- Which update announces your own messages from another device.
 - Whether history can show a message much later than newer ones. The bridge reads two minutes back again each time. A message that appears later than that could be missed, or covered by a read mark.
 - Whether a read mark with a date covers only messages up to that date.
-- Sending to large groups, quoted replies, forwarded messages, and media length and previews in the Bale apps.
+- Sending anything to Bale: text, quoted replies, large groups, and media length and previews in the Bale apps.
 - Bale's text length limit and error codes.
 - Whether the official badge covers every service account. Add missed ones to `BALE_EXCLUDED_USER_IDS`.
-- Topics, reactions and replies in a private bot chat, whether Telegram names the topic in every answer and button press, and its error after a topic is deleted.
-- Login, and long connections from outside Iran.
+- Telegram's error for a message to a topic that was deleted.
 
 ## Support This Project
 
