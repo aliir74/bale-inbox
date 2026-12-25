@@ -597,6 +597,13 @@ class Store:
         )
         return Queued(**row) if row else None
 
+    def queued(self, conversation_id: int) -> int:
+        row = self._one(
+            "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND state = 'queued'",
+            conversation_id,
+        )
+        return row["n"] if row else 0
+
     def count_attempt(self, item: Queued) -> int:
         self._run(
             "UPDATE messages SET attempts = attempts + 1 WHERE conversation_id = ? AND bale_id = ?",

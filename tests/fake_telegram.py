@@ -25,6 +25,7 @@ class Shown:
     reply_to: int | None = None
     buttons: list = field(default_factory=list)
     entities: list = field(default_factory=list)
+    silent: bool = False
 
 
 @dataclass
@@ -252,6 +253,7 @@ class FakeTelegram:
             (params.get("reply_parameters") or {}).get("message_id"),
             (params.get("reply_markup") or {}).get("inline_keyboard", []),
             params.get("entities") or params.get("caption_entities") or [],
+            bool(params.get("disable_notification")),
         )  # fmt: skip
         self.shown[shown.id] = shown
         return {"message_id": shown.id, **({"message_thread_id": topic} if topic else {})}
