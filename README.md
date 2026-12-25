@@ -10,7 +10,7 @@ Bale Inbox is a self-hosted bridge for reading and replying to Bale conversation
 ## How it works
 
 1. When someone writes to you on Bale, the bot creates a Telegram topic with the name of that person or group. It asks whether to sync the chat. The messages stay on Bale until you press **Sync**.
-2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You press Sync once for each chat; after that, new messages arrive by themselves. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions.
+2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You press Sync once for each chat; after that, new messages arrive by themselves. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions. **Delete topic** ignores the chat and removes its topic with all copies, after you confirm. The messages stay on Bale, and `/chats` can bring the chat back.
 3. What you send in a synced topic goes out at once from your own Bale account, exactly as written. Use Telegram's Reply to quote a message.
 
 Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Messages you send from the Bale app appear in the topic too. A copy that comes more than ten minutes late shows when the message was written, and while a chat catches up only its newest message makes a sound. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
@@ -32,9 +32,12 @@ If Bale is offline, messages wait on disk and go out in order when it returns. I
 | `/chats` | anywhere | Lists chats, with a button to change each choice |
 | `/status` | anywhere | Shows the connection and the queues |
 | `/sync`, `/ignore` | in a topic | Same as the buttons |
+| `/delete` | in a topic | Asks, then stops syncing and deletes the topic |
 | `/read` | in a topic | Marks the chat read on Bale, up to the newest message shown in the topic |
 
 The bridge marks nothing read on Bale unless you ask for it.
+
+Set `AUTO_SYNC_PEOPLE=yes` to skip the question for people: a new person's first message arrives at once, with a topic that is already synced. Groups still ask. A person you ignored stays ignored.
 
 ## Setup
 
@@ -75,7 +78,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 ## Privacy and risks
 
 - **Synced chats are copied to Telegram's cloud.** Bot chats are not end-to-end encrypted. The other people in the chat do not know about the copy.
-- **Names reach Telegram before you choose.** The topic is named after the person or group. Message text and media are not copied before Sync.
+- **Names reach Telegram before you choose.** The topic is named after the person or group. Message text and media are not copied before Sync. With `AUTO_SYNC_PEOPLE=yes`, messages from anyone who writes to you, strangers too, are copied without asking.
 - **The Bale client is unofficial.** The bridge uses [aiobale](https://github.com/aminmadaniofficial/aiobale), pinned to one commit. Bale could limit or block an account that uses it.
 - **`session.bale` gives full access to your Bale account**, and the bot token gives access to the bot chat. Never share or commit `~/.bale-inbox`. To revoke access, end the linked device in Bale and reset the token in BotFather.
 - **Stored on the Mac:** ids, dates, names, choices and queues. Message text is cleared after delivery, and the database file is rewritten within minutes so that no trace stays in it. The text of a failed message stays until you dismiss it. Media files are deleted after each transfer. The bridge writes no message text to its log.
@@ -90,6 +93,8 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Sync after Ignore starts from that moment. Messages from the ignored time stay on Bale, also when a later message quotes them.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start, or after Sync on an ignored chat, are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
+- A deleted topic cannot be restored. Bringing the chat back starts a new topic from that moment. A topic cannot be deleted while a message from it may still be on its way to Bale.
+- If you delete a synced chat's topic in Telegram itself, the chat stays synced and its next message opens a new topic. Use **Delete topic** to stop both.
 - Ignore and Cancel stop everything that has not left yet. A message that is on its way at that moment cannot be called back.
 - Chats are checked for bots and official accounts once, when they first appear. An id in `BALE_EXCLUDED_USER_IDS` also applies to known chats, and removing it later does not bring such a chat back.
 - If you replace a waiting file while the old one is uploading and Bale refuses the old one, the new one is marked as not sent too. Send it again.

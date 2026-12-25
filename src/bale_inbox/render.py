@@ -12,6 +12,8 @@ from .telegram import CAPTION_LIMIT, TEXT_LIMIT, utf16
 
 Buttons = list[list[dict[str, str]]]
 
+PANEL_VERSION = 2  # raise it when the panels change, so that chats already here get the new ones
+
 NAMES = {
     "photo": "photo",
     "video": "video",
@@ -44,29 +46,45 @@ def topic_name(conversation: Conversation) -> str:
     return conversation.title.strip()[:128] or "Unnamed Bale chat"
 
 
-def panel(conversation: Conversation) -> tuple[Rich, Buttons]:
+def panel(conversation: Conversation, confirming: bool = False) -> tuple[Rich, Buttons]:
+    """`confirming` asks whether to delete the topic."""
+
     def action(label: str, verb: str) -> dict[str, str]:
         return button(label, f"c:{conversation.id}:{conversation.nonce}:{verb}")
 
     name = topic_name(conversation)
+    if confirming:
+        text = Rich("Delete this topic and everything in it? Telegram cannot bring it back.\n\n")
+        text.add(name, "bold").add(
+            " stays on Bale with all its messages. New ones are not copied here, and the bot does"
+            " not ask again. To sync the chat later, use /chats."
+        )
+        return text, [[action("Delete topic", "delete"), action("Keep it", "keep")]]
     if conversation.state == "pending":
         text = Rich("New message in " if conversation.peer_type == GROUP else "New message from ")
         text.add(name, "bold").add(
             " on Bale.\n\nSync this chat here? Its messages stay on Bale until you press Sync."
         )
-        return text, [[action("Sync", "sync"), action("Ignore", "ignore")]]
+        return text, [
+            [action("Sync", "sync"), action("Ignore", "ignore")],
+            [action("Ignore and delete topic", "remove")],
+        ]
     if conversation.state == "enabled":
         text = Rich("Synced. What you send in this topic goes to ").add(name, "bold")
         text.add(" on Bale right away.")
         if conversation.read_done:
             at = datetime.fromtimestamp(conversation.read_done / 1000)
             text.add(f"\n\nMarked read on Bale up to {at:%b %-d, %H:%M}.")
-        return text, [[action("Mark read on Bale", "read")], [action("Stop syncing", "ignore")]]
+        return text, [
+            [action("Mark read on Bale", "read")],
+            [action("Stop syncing", "ignore")],
+            [action("Stop and delete topic", "remove")],
+        ]
     if conversation.state == "excluded":
         text = Rich("Excluded in the settings. ").add(name, "bold").add(" is never synced.")
-        return text, []
+        return text, [[action("Delete topic", "remove")]]
     text = Rich("Ignored. New messages from ").add(name, "bold").add(" stay on Bale.")
-    return text, [[action("Sync from now on", "sync")]]
+    return text, [[action("Sync from now on", "sync")], [action("Delete topic", "remove")]]
 
 
 def note(item: Outgoing) -> tuple[str, Buttons]:

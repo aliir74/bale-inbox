@@ -67,6 +67,7 @@ class Bridge:
         catch_up: int = 500,
         sweep_seconds: float = 300,
         excluded_users: frozenset[int] = frozenset(),
+        auto_sync_people: bool = False,
         status_delay: float = 0.7,
         poll_wait: int = 50,
     ) -> None:
@@ -74,7 +75,7 @@ class Bridge:
         self.intake = Intake(store, telegram.owner)
         self._media_dir = media_dir
         self._catch_up, self._sweep_seconds = catch_up, sweep_seconds
-        self._excluded_users = excluded_users
+        self._excluded_users, self._auto_sync_people = excluded_users, auto_sync_people
         self._status_delay, self._poll_wait = status_delay, poll_wait
         self.panels = Lanes("panel", self._panel, max_backoff=1800)
         self.syncs = Lanes("sync", self._sync, parallel=4)
@@ -83,9 +84,10 @@ class Bridge:
         self.reads = Lanes("read", self._read)
         self.statuses = Lanes("status", self._status, parallel=4)
         self.sweeps = Lanes("sweep", self._sweep, parallel=1)
+        self.removals = Lanes("delete topic", self._remove_topic)  # its keys are topic ids
         self._lanes = (
             self.panels, self.syncs, self.deliveries, self.sends,
-            self.reads, self.statuses, self.sweeps,
+            self.reads, self.statuses, self.sweeps, self.removals,
         )  # fmt: skip
         # Announced messages that history did not show yet: {chat: {id: (date, tries)}}
         self._expected: dict[int, dict[int, tuple[int, int]]] = {}
@@ -105,6 +107,7 @@ class Bridge:
         self.store.recover()
         self.store.tidy()
         self.store.baseline()
+        self.store.redraw_panels(render.PANEL_VERSION)
         for conversation in self.store.conversations("new", "pending", "enabled", "ignored"):
             if conversation.peer_type == USER and conversation.peer_id in self._excluded_users:
                 self.store.exclude(conversation.id)
@@ -144,6 +147,8 @@ class Bridge:
             self.deliveries.kick(conversation_id)
         for conversation_id in self.store.conversations_to_send():
             self.sends.kick(conversation_id)
+        for topic_id in self.store.topics_to_delete():
+            self.removals.kick(topic_id)
         self._show_statuses()
 
     def _show_statuses(self) -> None:
@@ -156,7 +161,7 @@ class Bridge:
             text = "Bale refused the saved login. Run bale-inbox login on the Mac, then restart."
             self._spawn(self._say(text, None, None))
 
-    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
+    def _spawn(self, work: Coroutine[Any, Any, Any]) -> None:
         async def guarded() -> None:
             try:
                 await work
@@ -227,6 +232,11 @@ class Bridge:
             self.syncs.kick(args[0])
         elif kind == "read":
             self.reads.kick(args[0])
+        elif kind == "moved":
+            text = "The buttons moved to the end of this topic."
+            self._spawn(self.telegram.edit_text(args[0], text))
+        elif kind == "delete_topic":
+            self.removals.kick(args[0])
         elif kind == "answer":
             self._spawn(self.telegram.answer(*args))
         elif kind == "say":
@@ -259,6 +269,8 @@ class Bridge:
         chats = self.store.conversations("pending", "enabled", "ignored")
         if not chats:
             return "No chats yet. A topic appears when someone writes to you on Bale.", []
+        if len(chats) > 40:  # a chat without a topic can only be changed here, so it comes first
+            chats.sort(key=lambda chat: chat.topic_id is not None)
         shown = chats[:40]
         lines, buttons = [], []
         for chat in shown:
@@ -269,7 +281,7 @@ class Bridge:
             label = ("Stop: " if verb == "ignore" else "Sync: ") + name[:40]
             buttons.append([render.button(label, f"c:{chat.id}:{chat.nonce}:{verb}")])
         if len(chats) > len(shown):
-            lines.append(f"and {len(chats) - len(shown)} more, each in its own topic")
+            lines.append(f"and {len(chats) - len(shown)} more")
         return "✅ synced   🔕 ignored   ❔ waiting for you\n\n" + "\n".join(lines), buttons
 
     async def _send_chats(self, topic: int | None) -> None:
@@ -444,9 +456,12 @@ class Bridge:
             try:
                 if conversation.state == "new":
                     info = await self._classify(conversation.peer)
-                    self.store.classify(conversation_id, info)
+                    auto = self._auto_sync_people and conversation.peer_type == USER
+                    self.store.classify(conversation_id, info, enable=auto)
                     if info.excluded:
                         log.info("Skipped a chat: %s", info.excluded)
+                    elif auto:
+                        self.syncs.kick(conversation_id)
                     continue
                 if conversation.topic_id is None:
                     if conversation.state in ("ignored", "excluded"):
@@ -475,7 +490,7 @@ class Bridge:
 
     async def _show_panel(self, conversation: Conversation) -> None:
         assert conversation.topic_id
-        text, buttons = render.panel(conversation)
+        text, buttons = render.panel(conversation, self.store.confirming(conversation))
         panel_id = conversation.panel_id
         if panel_id is None or not await self.telegram.edit_text(
             panel_id, text.text, entities=text.entities, buttons=buttons
@@ -490,6 +505,23 @@ class Bridge:
         self.store.set_panel(
             conversation.id, conversation.topic_id, panel_id, conversation.panel_rev
         )
+
+    async def _remove_topic(self, topic_id: int) -> float | None:
+        """Delete a topic the owner gave up. No chat points at it any more."""
+        try:
+            await self.telegram.delete_topic(topic_id)
+        except TelegramUnavailable:
+            return PAUSE
+        except TopicGone:
+            pass  # deleted by an earlier try, or by the owner
+        except TelegramError as error:
+            log.warning("Telegram did not delete a topic (%d)", error.code)
+            if error.code != 400:
+                return 60
+            text = "Telegram did not delete this topic. Delete it yourself. It is not synced."
+            self._spawn(self._say(text, topic_id, None))
+        self.store.topic_deleted(topic_id)
+        return None
 
     async def _classify(self, peer: Peer) -> PeerInfo:
         if peer.type == USER and peer.id in self._excluded_users:

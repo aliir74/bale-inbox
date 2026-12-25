@@ -297,6 +297,10 @@ class Telegram:
         topic = await self.call("createForumTopic", {"chat_id": self.owner, "name": name})
         return topic["message_thread_id"]
 
+    async def delete_topic(self, topic: int) -> None:
+        """Delete a topic with everything in it."""
+        await self.call("deleteForumTopic", {"chat_id": self.owner, "message_thread_id": topic})
+
     async def download(self, file_id: str, path: Path) -> None:
         info = await self.call("getFile", {"file_id": file_id})
         url = f"{self._base}/file/bot{self._token}/{info['file_path']}"

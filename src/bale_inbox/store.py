@@ -343,15 +343,19 @@ class Store:
         assert conversation
         return conversation
 
-    def classify(self, conversation_id: int, info: PeerInfo) -> None:
-        self._run(
-            "UPDATE conversations SET state = ?, title = ?, chat_type = ?"
-            " WHERE id = ? AND state = 'new'",
-            "excluded" if info.excluded else "pending",
-            "" if info.excluded else info.title,
-            info.chat_type,
-            conversation_id,
-        )
+    def classify(self, conversation_id: int, info: PeerInfo, *, enable: bool = False) -> None:
+        """Leave the chat out, or ask the owner. `enable` is the owner's yes in the settings."""
+        with self.transaction():
+            classified = self._run(
+                "UPDATE conversations SET state = ?, title = ?, chat_type = ?"
+                " WHERE id = ? AND state = 'new'",
+                "excluded" if info.excluded else "pending",
+                "" if info.excluded else info.title,
+                info.chat_type,
+                conversation_id,
+            )
+            if classified and enable and not info.excluded:
+                self.enable(conversation_id)
 
     def set_topic(self, conversation_id: int, topic_id: int) -> None:
         self._run("UPDATE conversations SET topic_id = ? WHERE id = ?", topic_id, conversation_id)
@@ -387,6 +391,73 @@ class Store:
             _nonce(),
             conversation_id,
         )
+
+    def redraw_panels(self, version: int) -> None:
+        """Show every panel again after an update of the bridge changed how panels look."""
+        with self.transaction():
+            if self.get("panels") != str(version):
+                self._run("UPDATE conversations SET panel_rev = panel_rev + 1")
+                self.set("panels", version)
+
+    def ask_delete(self, conversation_id: int, *, below: bool = False) -> None:
+        """Turn the panel into the question whether to delete the topic.
+
+        `below` moves the panel to the end of the topic. The question is tied to the nonce, so
+        any decision made meanwhile withdraws it.
+        """
+        with self.transaction():
+            if below:
+                self.renew_panel(conversation_id)
+            conversation = self.conversation(conversation_id)
+            assert conversation
+            self.set(f"confirm:{conversation_id}", conversation.nonce)
+            self._redraw(conversation_id)
+
+    def confirming(self, conversation: Conversation) -> bool:
+        """The panel asks whether to delete the topic."""
+        return self.get(f"confirm:{conversation.id}") == conversation.nonce
+
+    def keep_topic(self, conversation_id: int) -> None:
+        with self.transaction():
+            self._run("DELETE FROM meta WHERE key = ?", f"confirm:{conversation_id}")
+            self._redraw(conversation_id)
+
+    def _redraw(self, conversation_id: int) -> None:
+        self._run(
+            "UPDATE conversations SET panel_rev = panel_rev + 1 WHERE id = ?", conversation_id
+        )
+
+    def delete_topic(self, conversation_id: int) -> bool:
+        """Opt out and give the topic up. The chat never points at it again.
+
+        False while a message may be on its way to Bale: the topic is where the owner learns
+        whether it arrived.
+        """
+        with self.transaction():
+            conversation = self.conversation(conversation_id)
+            assert conversation and conversation.topic_id
+            if self._one(
+                "SELECT 1 FROM outbox WHERE conversation_id = ? AND state IN ('sending', 'uncertain')",
+                conversation_id,
+            ):
+                return False
+            self.ignore(conversation_id)
+            self.forget_topic(conversation_id, conversation.topic_id)
+            self._run("DELETE FROM meta WHERE key = ?", f"confirm:{conversation_id}")
+            self.set(f"delete_topic:{conversation.topic_id}", 1)
+            # There is no place left to show the state of a message from this topic.
+            self._run(
+                "UPDATE outbox SET shown = show, note_id = NULL WHERE topic_id = ?",
+                conversation.topic_id,
+            )
+            return True
+
+    def topics_to_delete(self) -> list[int]:
+        rows = self._all("SELECT key FROM meta WHERE key GLOB 'delete_topic:*'")
+        return [int(row["key"].split(":")[1]) for row in rows]
+
+    def topic_deleted(self, topic_id: int) -> None:
+        self._run("DELETE FROM meta WHERE key = ?", f"delete_topic:{topic_id}")
 
     def enable(self, conversation_id: int) -> bool:
         """Opt in. The first yes catches up on waiting messages; a yes after Ignore does not."""

@@ -45,6 +45,7 @@ class FakeTelegram:
     unfiled: int = 0  # put this many messages outside any topic and leave the topic out
     misfile: int = 0  # accept this many messages for a missing topic, but file them elsewhere
     refuse_kinds: set[str] = field(default_factory=set)
+    refuse_delete: bool = False  # Telegram keeps a topic it was told to delete
     proxy_error: int | None = None  # a server in between refuses one upload with an HTML page
     calls: list[str] = field(default_factory=list)
     next_id: int = 100
@@ -204,6 +205,13 @@ class FakeTelegram:
                 topic = self._id()
                 self.topics[topic] = params["name"]
                 return {"message_thread_id": topic, "name": params["name"]}
+            case "deleteForumTopic":
+                if self.refuse_delete:
+                    raise ValueError("not enough rights")
+                if params["message_thread_id"] not in self.topics:
+                    raise ValueError("TOPIC_ID_INVALID")
+                self.delete_topic(params["message_thread_id"])
+                return True
             case "getFile":
                 return {"file_path": params["file_id"]}
             case "setMessageReaction":

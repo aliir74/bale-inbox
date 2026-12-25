@@ -187,6 +187,16 @@ def test_wrong_settings_stop_the_start(tmp_path, changes):
     assert "AAAA" not in str(caught.value)
 
 
+def test_people_are_synced_without_asking_only_if_told_so(tmp_path):
+    write_config(tmp_path)
+    assert config.load(tmp_path).auto_sync_people is False
+    write_config(tmp_path, AUTO_SYNC_PEOPLE="Yes")
+    assert config.load(tmp_path).auto_sync_people is True
+    write_config(tmp_path, AUTO_SYNC_PEOPLE="maybe")
+    with pytest.raises(config.ConfigError, match="yes or no"):
+        config.load(tmp_path)
+
+
 def test_readable_settings_file_is_refused(tmp_path):
     write_config(tmp_path)
     (tmp_path / "config.env").chmod(0o644)
