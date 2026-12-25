@@ -46,8 +46,10 @@ def topic_name(conversation: Conversation) -> str:
     return conversation.title.strip()[:128] or "Unnamed Bale chat"
 
 
-def panel(conversation: Conversation, confirming: bool = False) -> tuple[Rich, Buttons]:
-    """`confirming` asks whether to delete the topic."""
+def panel(
+    conversation: Conversation, confirming: bool = False, waiting: bool = False
+) -> tuple[Rich, Buttons]:
+    """`confirming` asks whether to delete the topic. `waiting` means its start is not settled."""
 
     def action(label: str, verb: str) -> dict[str, str]:
         return button(label, f"c:{conversation.id}:{conversation.nonce}:{verb}")
@@ -76,7 +78,9 @@ def panel(conversation: Conversation, confirming: bool = False) -> tuple[Rich, B
     if conversation.state == "enabled":
         text = Rich("Synced. What you send in this topic goes to ").add(name, "bold")
         text.add(" on Bale right away.")
-        if conversation.hidden_before:  # synced again after Ignore
+        if waiting:
+            text.add("\n\nNothing is copied yet. The bridge is waiting for Bale to tell its time.")
+        elif conversation.hidden_before:  # synced again after Ignore
             at = datetime.fromtimestamp(conversation.hidden_before / 1000)
             text.add(f"\n\nMessages from before {at:%b %-d, %H:%M:%S} stay on Bale.")
         if conversation.read_done:

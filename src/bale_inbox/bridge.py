@@ -373,10 +373,13 @@ class Bridge:
             self.store.tidy()
             self.sweeps.kick(0)
 
-    async def _read_clock(self) -> None:
+    async def _read_clock(self) -> int | None:
+        """How far Bale's clock is ahead now at most. None if Bale did not tell its time."""
         ahead = await self.bale.session.clock()
-        if ahead is not None:
-            self.store.set_bale_clock(ahead + CLOCK_SPREAD)
+        if ahead is None:
+            return None
+        self.store.set_bale_clock(ahead + CLOCK_SPREAD)
+        return ahead + CLOCK_SPREAD
 
     async def _sweep(self, _: int) -> float | None:
         """Compare the chat list with what is stored, to catch anything no push announced."""
@@ -456,8 +459,10 @@ class Bridge:
         if not conversation.dirty or not self.bale.online:
             return None
         if self.store.reopened(conversation_id):
-            await self._read_clock()
-            self.store.settle(conversation)
+            ahead = await self._read_clock()
+            if ahead is None:
+                return PAUSE  # without the time, an ignored message could look like a new one
+            self.store.settle(conversation, ahead)
             self.panels.kick(conversation_id)  # it shows the start
             return 0.001  # look at the chat again and read from there
         announced = [date for date, _ in self._expected.get(conversation_id, {}).values()]
@@ -553,7 +558,11 @@ class Bridge:
 
     async def _show_panel(self, conversation: Conversation) -> None:
         assert conversation.topic_id
-        text, buttons = render.panel(conversation, self.store.confirming(conversation))
+        text, buttons = render.panel(
+            conversation,
+            self.store.confirming(conversation),
+            self.store.reopened(conversation.id),
+        )
         panel_id = conversation.panel_id
         if panel_id is None or not await self.telegram.edit_text(
             panel_id, text.text, entities=text.entities, buttons=buttons

@@ -23,7 +23,6 @@ from typing import Any
 from .bale.models import BaleMessage, Content, Media, Peer, PeerInfo, Quote
 
 SCHEMA_VERSION = 1
-UNKNOWN_CLOCK = 60_000  # assumed difference between the clocks until Bale's was read
 
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -484,8 +483,8 @@ class Store:
             if not conversation or conversation.state not in ("pending", "ignored"):
                 return False
             if conversation.state == "ignored":
-                # Only a first guess. `settle` corrects it with a fresh look at Bale's clock before
-                # anything is copied.
+                # Only a guess, from the last look at Bale's clock. Nothing is copied until `settle`
+                # has corrected it with a fresh one.
                 now = now_ms()
                 start = max(now + self.bale_clock(), conversation.heard + 1)
                 self.set(f"reopened:{conversation_id}", f"{now} {conversation.heard}")
@@ -509,16 +508,17 @@ class Store:
         self.set("bale_ahead", ahead)
 
     def bale_clock(self) -> int:
-        """How far Bale's clock is ahead of this one at most, in ms."""
-        return int(self.get("bale_ahead") or UNKNOWN_CLOCK)
+        """How far Bale's clock was ahead of this one at most, in ms, at the last look."""
+        return int(self.get("bale_ahead") or 0)
 
     def reopened(self, conversation_id: int) -> bool:
-        """The chat is synced again after Ignore, and its start is not settled yet."""
+        """The chat is synced again after Ignore, and nothing is copied before `settle`."""
         return self.get(f"reopened:{conversation_id}") is not None
 
-    def settle(self, seen: Conversation) -> None:
+    def settle(self, seen: Conversation, ahead: int) -> None:
         """Start a chat that is synced again where every message is newer than that decision.
 
+        `ahead` is how far Bale's clock is ahead of this one at most, read after the decision.
         The first guess counts too: this clock may have been set right in the meantime.
         """
         with self.transaction():
@@ -526,7 +526,7 @@ class Store:
             if not current or not value or current.epoch != seen.epoch:
                 return  # the owner decided again
             pressed, heard = map(int, value.split())
-            start = max(current.floor, pressed + self.bale_clock(), heard + 1)
+            start = max(current.floor, pressed + ahead, heard + 1)
             self._run(
                 "UPDATE conversations SET since = ?, floor = ?, hidden_before = ? WHERE id = ?",
                 start,

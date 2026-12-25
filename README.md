@@ -90,7 +90,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
 - Stickers, polls and other special types are announced but not copied, and cannot be sent.
 - The first Sync and a long outage copy at most `CATCH_UP_LIMIT` messages for each chat. The topic says when older ones were left out.
-- Sync after Ignore starts about two seconds after the bridge reads your press, because the two clocks never agree exactly. The message with the buttons shows the exact time. Everything from before it stays on Bale, also when a later message quotes it. If Bale's server does not tell its time, the start is a minute later.
+- Sync after Ignore starts about two seconds after the bridge reads your press, because the two clocks never agree exactly. The message with the buttons shows the exact time. Everything from before it stays on Bale, also when a later message quotes it. Nothing is copied until Bale's server has told its time, and until then that message says so.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start are skipped.
 - Telegram keeps unread bot updates for 24 hours. If the Mac is off for longer, older messages you wrote are lost and get no mark.
 - A deleted topic cannot be restored. Bringing the chat back starts a new topic from that moment. A topic cannot be deleted while a message from it may still be on its way to Bale.
@@ -123,6 +123,7 @@ These points come from aiobale's source and Telegram's documentation, and still 
 - Whether a read mark with a date covers only messages up to that date.
 - Sending anything to Bale: text, quoted replies, large groups, and media length and previews in the Bale apps.
 - Bale's text length limit and error codes.
+- Whether the servers that date messages always agree with Bale's web server within a second. The start of a chat that is synced again depends on it.
 - Whether the official badge covers every service account. Add missed ones to `BALE_EXCLUDED_USER_IDS`.
 - Telegram's error for a message to a topic that was deleted.
 

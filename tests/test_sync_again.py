@@ -148,25 +148,38 @@ async def test_the_clock_is_read_again_after_the_press(world):
     assert SECRET not in world.telegram.everything()
 
 
-async def test_without_bales_clock_the_start_is_a_minute_later(world):
-    world.bale.dateless = True
+@pytest.mark.parametrize(("known", "skew"), [(False, 65_000), (True, 25_000)])
+async def test_nothing_is_copied_until_bale_tells_its_time(world, known, skew):
+    """The bridge never read Bale's clock, or it changed since the last look."""
+    world.bale.dateless = not known
+    world.bale.skew = 5000 if known else skew
     await world.start()
     await world.sync(SARA, "Sara")
     await stop_syncing(world)
-    await world.bale.write(SARA, SARA.id, SECRET, announce=False)
+    await lose_bale(world)
+    world.bale.skew, world.bale.dateless = skew, True
+    ignored = await world.bale.write(SARA, SARA.id, SECRET)
     await sync_again(world)
-    await eventually(lambda: start(world) > world.bale.now() + 50_000)
-    world.later(70)
+    world.later(3)
     await world.bale.write(SARA, SARA.id, "new")
-    await eventually(lambda: "new" in world.telegram.chat("Sara"))
+    world.bale.down = False
+    await eventually(lambda: world.user.online)
+    await world.quiet()
+    assert world.telegram.chat("Sara") == ["hello"]
+    assert "Nothing is copied yet" in world.telegram.panel("Sara").text
+    await world.restart()
+    world.bale.dateless = False
+    await eventually(lambda: world.telegram.chat("Sara") == ["hello", "new"])
+    await eventually(lambda: start(world) > ignored.date)
     assert SECRET not in world.telegram.everything()
 
 
 async def test_an_announced_message_stays_on_bale_whatever_the_clocks_say(world):
-    world.bale.dateless, world.bale.skew = True, 3_600_000
+    """Bale dates messages later than the server that tells the time."""
     await world.start()
     await world.sync(SARA, "Sara")
     await stop_syncing(world)
+    world.later(20)
     await world.bale.write(SARA, SARA.id, SECRET)
     await world.quiet(0.2)
     await sync_again(world)
