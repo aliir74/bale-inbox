@@ -61,7 +61,7 @@ async def test_opting_out_stops_a_message_held_by_the_rate_limit(world):
     world.telegram.send(topic, "/ignore")
     await eventually(lambda: world.store.by_topic(topic).state == "ignored")
     hold.release()
-    await world.quiet()
+    await world.delivered()
     assert SECRET not in world.telegram.everything()
 
 
@@ -262,11 +262,14 @@ async def test_a_waiting_delivery_stops_until_the_decisions_are_read(world):
     hold = world.hold()
     await world.bale.write(SARA, SARA.id, SECRET)
     await eventually(lambda: hold.waiting)
-    world.telegram.poll_delay = 1.5
+    reading = asyncio.Event()
+    world.telegram.gates += [("getUpdates", reading)] * 50
     await world.bale.disconnect()
     await eventually(lambda: not world.bridge._current)
-    hold.release()  # its turn comes before the decision is read
     world.telegram.send(topic, "/ignore")
+    hold.release()  # its turn comes before the decision is read
+    await world.delivered()
+    reading.set()
     await eventually(lambda: world.store.by_topic(topic).state == "ignored")
     await world.quiet()
     assert SECRET not in world.telegram.everything()
@@ -352,21 +355,31 @@ async def test_history_that_cannot_be_paged_is_no_proof(world):
 async def test_waiting_time_starts_when_the_attempt_ends(world, monkeypatch):
     """Bale can accept a message just before the request times out."""
     monkeypatch.setattr(bridge, "_backoff", lambda tries: 0.1)
-    monkeypatch.setattr(bridge, "SETTLE", 3)
+    now = int(time.time() * 1000)  # moves only when the test says so
+    for module in (bridge, store):
+        monkeypatch.setattr(module, "now_ms", lambda: now)
     await world.start()
     topic = await world.sync(SARA, "Sara")
     world.bale.push = False
     world.bale.lose_answers = 1
-    accept = world.bale.gates["SendMessage"] = asyncio.Event()
+    send, find = world.user.send, world.user.find_message
+
+    async def slow(peer, chat_type, message_id, *rest):
+        nonlocal now
+        world.bale.hidden = {message_id}
+        try:
+            return await send(peer, chat_type, message_id, *rest)
+        finally:
+            now += 60_000
+
+    async def look(*args):
+        found = await find(*args)
+        world.bale.hidden = set()  # history shows it from the next look on
+        return found
+
+    monkeypatch.setattr(world.user, "send", slow)
+    monkeypatch.setattr(world.user, "find_message", look)
     message = world.telegram.send(topic, "once")
-    await eventually(lambda: "SendMessage" in world.bale.requests)
-    item = lambda: world.store.outgoing_by_telegram(message)  # noqa: E731
-    world.bale.hidden = {item().bale_id}
-    for module in (bridge, store):  # the attempt takes a minute
-        monkeypatch.setattr(module, "now_ms", lambda: int(time.time() * 1000) + 60_000)
-    accept.set()
-    await eventually(lambda: item().checks or len(world.bale.sends) > 1)
-    world.bale.hidden = set()
     await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
     assert len(world.bale.sends) == 1
 

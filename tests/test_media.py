@@ -147,9 +147,9 @@ async def test_opting_out_during_a_download_shows_nothing(world):
     world.telegram.press(world.telegram.panel("Sara"), "Stop")
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Ignored"))
     download.set()
-    await world.quiet()
+    await world.delivered()
     assert world.telegram.chat("Sara") == ["hello"]
-    await eventually(lambda: not list((world.dir / "media").iterdir()))
+    assert not list((world.dir / "media").iterdir())
 
 
 def sticker(large: int, small: int = 0) -> dict:

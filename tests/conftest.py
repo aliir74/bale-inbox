@@ -119,6 +119,10 @@ class World:
     def hold(self) -> Hold:
         return Hold(self._api._pacer)
 
+    async def delivered(self) -> None:
+        """Wait until the bridge has finished what it was copying to Telegram."""
+        await eventually(lambda: not self.bridge.deliveries._running)
+
     def later(self, seconds: float) -> None:
         """Let time pass on Bale, for its next messages."""
         self.bale.clock = max(self.bale.clock, self.bale.now()) + int(seconds * 1000)

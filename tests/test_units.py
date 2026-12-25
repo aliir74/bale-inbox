@@ -6,7 +6,7 @@ import logging
 import random
 import re
 import sys
-import time
+from types import SimpleNamespace
 
 import pytest
 from aiobale.client.session.aiohttp import AiohttpSession
@@ -270,11 +270,30 @@ def test_private_files(tmp_path):
 # ---- pacing ----
 
 
-async def test_pacer_allows_a_burst_then_slows_down():
+@pytest.fixture
+def clock(monkeypatch):
+    """The pacer's own time. Only its waits move it."""
+    now = [0.0]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("bale_inbox.telegram.time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr("bale_inbox.telegram.asyncio.sleep", sleep)
+    return now
+
+
+async def test_pacer_allows_a_burst_then_slows_down(clock):
     pacer = Pacer(rate=2, burst=3)
-    started = time.monotonic()
     for _ in range(3):
         await pacer.wait()
-    assert time.monotonic() - started < 0.4
+    assert clock == [0]
     await pacer.wait()
-    assert time.monotonic() - started >= 0.45
+    assert clock == [0.5]
+
+
+async def test_pacer_waits_as_long_as_telegram_asks(clock):
+    pacer = Pacer()
+    pacer.block(30)
+    await pacer.wait()
+    assert clock == [30]
