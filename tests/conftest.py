@@ -32,6 +32,23 @@ async def eventually(check, timeout: float = 8.0):
         await asyncio.sleep(0.01)
 
 
+class Hold:
+    """Telegram's rate limit holds every new message back until `release`."""
+
+    def __init__(self, pacer) -> None:
+        self.waiting = 0
+        self._turn, self._released = pacer.wait, asyncio.Event()
+        pacer.wait = self._wait
+
+    async def _wait(self) -> None:
+        self.waiting += 1
+        await self._released.wait()
+        await self._turn()
+
+    def release(self) -> None:
+        self._released.set()
+
+
 class World:
     """The real bridge between two fake servers."""
 
@@ -98,6 +115,9 @@ class World:
         await eventually(lambda: any(first in line for line in self.telegram.chat(name)))
         await eventually(lambda: self.telegram.panel(name).text.startswith("Synced"))
         return self.telegram.topic(name)
+
+    def hold(self) -> Hold:
+        return Hold(self._api._pacer)
 
     def later(self, seconds: float) -> None:
         """Let time pass on Bale, for its next messages."""

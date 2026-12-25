@@ -20,7 +20,7 @@ async def test_mark_read_covers_only_what_was_shown(world):
     topic = await world.sync(SARA, "Sara")
     shown = await world.bale.write(SARA, SARA.id, "seen")
     await eventually(lambda: "seen" in world.telegram.chat("Sara"))
-    world._api._pacer.block(1.5)  # Telegram's rate limit holds the next message back
+    world.hold()
     await world.bale.write(SARA, SARA.id, "not shown yet")
     await eventually(lambda: world.store.counts()["to_telegram"] == 1)
     world.telegram.send(topic, "/read")

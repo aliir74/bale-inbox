@@ -149,7 +149,7 @@ async def test_opting_out_during_a_download_shows_nothing(world):
     download.set()
     await world.quiet()
     assert world.telegram.chat("Sara") == ["hello"]
-    assert not list((world.dir / "media").iterdir())
+    await eventually(lambda: not list((world.dir / "media").iterdir()))
 
 
 def sticker(large: int, small: int = 0) -> dict:
@@ -224,7 +224,7 @@ async def test_owner_media_reaches_bale_intact(world, field, extra, kind, second
     if seconds_at:
         number = {"video": 2, "voice": 3, "gif": 4, "audio": 5}[kind]
         assert ext.sub(number).int(seconds_at) == 4000
-    assert not list((world.dir / "media").iterdir())
+    await eventually(lambda: not list((world.dir / "media").iterdir()))
     await world.quiet()
     assert len(copies(world, "Sara")) == 0, "an own message must not come back as a copy"
 
