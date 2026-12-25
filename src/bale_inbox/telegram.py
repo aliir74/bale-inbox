@@ -219,6 +219,7 @@ class Telegram:
             "gif": ("sendAnimation", "animation"),
             "voice": ("sendVoice", "voice"),
             "audio": ("sendAudio", "audio"),
+            "sticker": ("sendSticker", "sticker"),  # shows no caption
         }.get(kind, ("sendDocument", "document"))
         params = self._target(topic, reply_to, silent)
         params |= {"caption": caption or None, "caption_entities": entities or None}

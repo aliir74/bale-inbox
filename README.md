@@ -13,7 +13,7 @@ Bale Inbox is a self-hosted bridge for reading and replying to Bale conversation
 2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You press Sync once for each chat; after that, new messages arrive by themselves. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions. **Delete topic** ignores the chat and removes its topic with all copies, after you confirm. The messages stay on Bale, and `/chats` can bring the chat back.
 3. What you send in a synced topic goes out at once from your own Bale account, exactly as written. Use Telegram's Reply to quote a message.
 
-Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Messages you send from the Bale app appear in the topic too. A copy that comes more than ten minutes late shows when the message was written, and when several messages arrive together only the newest makes a sound. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
+Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Stickers arrive from Bale too. Messages you send from the Bale app appear in the topic too. A copy that comes more than ten minutes late shows when the message was written, and when several messages arrive together only the newest makes a sound. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
 
 Your message shows its state:
 
@@ -88,7 +88,8 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 
 - Edits, deletions and reactions are not synced. Editing a message that is still waiting corrects it.
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
-- Stickers, polls and other special types are announced but not copied, and cannot be sent.
+- Stickers are copied from Bale but cannot be sent. One that needs a label, such as the sender's name in a group, arrives as a photo.
+- Polls and other special types are announced but not copied, and cannot be sent.
 - The first Sync and a long outage copy at most `CATCH_UP_LIMIT` messages for each chat. The topic says when older ones were left out.
 - Sync after Ignore starts about two seconds after the bridge reads your press, because the two clocks never agree exactly. The message with the buttons shows the exact time. Everything from before it stays on Bale, also when a later message quotes it. Nothing is copied until Bale's server has told its time, and until then that message says so.
 - Keep the Mac's clock set automatically. If it runs ahead of Bale's, messages from the first moments after the first start are skipped.
