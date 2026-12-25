@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from conftest import eventually
 from fake_bale import FAMILY, ME, OMID, SARA
+
+from bale_inbox import bridge
 
 
 async def test_message_prompt_sync_and_answer(world):
@@ -114,3 +118,29 @@ async def test_long_text_is_split_without_loss(world):
     await world.bale.write(SARA, SARA.id, text)
     await eventually(lambda: "".join(world.telegram.chat("Sara")[1:]) == text)
     assert len(world.telegram.chat("Sara")) > 3
+
+
+async def test_late_copies_show_their_time_and_only_the_newest_rings(world, monkeypatch):
+    monkeypatch.setattr(bridge, "LATE", -60_000)  # every message counts as late
+    await world.start()
+    await world.bale.write(FAMILY, OMID.id, "first")
+    await world.bale.write(FAMILY, ME, "mine")
+    await world.bale.write(FAMILY, OMID.id, "last")
+    await eventually(lambda: world.telegram.panel("Family"))
+    world.telegram.press(world.telegram.panel("Family"), "Sync")
+    lines = await eventually(lambda: len(found := world.telegram.chat("Family")) == 3 and found)
+    times = [
+        f"{datetime.fromtimestamp(m.date / 1000):%b %-d, %H:%M}" for m in world.bale.chats[FAMILY]
+    ]
+    assert lines == [
+        f"Omid · {times[0]}\nfirst", f"You, from Bale · {times[1]}\nmine", f"Omid · {times[2]}\nlast",
+    ]  # fmt: skip
+    copies = [m for m in world.telegram.shown.values() if m.text in lines]
+    assert [m.silent for m in copies] == [True, True, False]
+
+
+async def test_messages_on_time_carry_no_time(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    await world.bale.write(SARA, SARA.id, "now")
+    await eventually(lambda: world.telegram.chat("Sara") == ["hello", "now"])

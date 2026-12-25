@@ -102,14 +102,25 @@ class Copy:
 
 
 def bale_message(
-    conversation: Conversation, message: BaleMessage, me: int, name: str, quote_known: bool
+    conversation: Conversation,
+    message: BaleMessage,
+    me: int,
+    name: str,
+    quote_known: bool,
+    late: bool = False,
 ) -> Copy:
+    """`late` adds the time it was written, because Telegram shows only when the copy came."""
     head = Rich()
     content = message.content
     if message.sender_id == me:
-        head.add("You, from Bale", "bold").add("\n")
+        head.add("You, from Bale", "bold")
     elif conversation.peer_type == GROUP:
-        head.add(name, "bold").add("\n")
+        head.add(name, "bold")
+    if late:
+        at = datetime.fromtimestamp(message.date / 1000)
+        head.add(" · " if head.text else "").add(f"{at:%b %-d, %H:%M}", "italic")
+    if head.text:
+        head.add("\n")
     if content.kind == "empty" and message.quote:  # Bale's form of a forwarded message
         head.add("Forwarded", "italic").add("\n")
         content = message.quote.content

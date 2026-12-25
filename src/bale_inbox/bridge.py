@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 MAX_TRIES = 8
 OVERLAP = 2 * 60_000  # read this far back again, for messages that history shows late
 SETTLE = 30.0  # seconds before "not in history" proves that a message did not arrive
+LATE = 10 * 60_000  # a copy that comes this much later shows when the message was written
 PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
 CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
 
@@ -539,7 +540,12 @@ class Bridge:
         quoted = None
         if message.quote:
             quoted = self.store.telegram_id(conversation.id, message.quote.message_id, topic)
-        copy = render.bale_message(conversation, message, self.bale.me, name, quoted is not None)
+        late = now_ms() - message.date > LATE
+        copy = render.bale_message(
+            conversation, message, self.bale.me, name, quoted is not None, late
+        )
+        if late and self.store.queued(conversation.id) > 1:
+            copy.silent = True  # while catching up, only the newest message makes a sound
         if copy.media and not item.progress and not await self._fetch(item, copy, path):
             return  # it is stored as text now, so the next round shows it
 

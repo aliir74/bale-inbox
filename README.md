@@ -10,10 +10,10 @@ Bale Inbox is a self-hosted bridge for reading and replying to Bale conversation
 ## How it works
 
 1. When someone writes to you on Bale, the bot creates a Telegram topic with the name of that person or group. It asks whether to sync the chat. The messages stay on Bale until you press **Sync**.
-2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions.
+2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You press Sync once for each chat; after that, new messages arrive by themselves. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions.
 3. What you send in a synced topic goes out at once from your own Bale account, exactly as written. Use Telegram's Reply to quote a message.
 
-Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Messages you send from the Bale app appear in the topic too. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
+Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Messages you send from the Bale app appear in the topic too. A copy that comes more than ten minutes late shows when the message was written, and while a chat catches up only its newest message makes a sound. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
 
 Your message shows its state:
 
