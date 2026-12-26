@@ -83,6 +83,7 @@ class FakeBale:
     refuse_history: dict[Peer, tuple[int, str]] = field(default_factory=dict)
     gates: dict[str, asyncio.Event] = field(default_factory=dict)  # requests that must wait
     reactions: dict[int, dict[str, list[int]]] = field(default_factory=dict)  # {id: {emoji: who}}
+    busy: list[str] = field(default_factory=list)  # requests to turn away once
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -222,6 +223,9 @@ class FakeBale:
         self.requests.append(method)
         if gate := self.gates.get(method):
             await gate.wait()
+        if method in self.busy:
+            self.busy.remove(method)
+            return {1: {1: 14, 2: "unavailable"}}
         return await getattr(self, f"_{method}")(body, socket)
 
     async def _LoadDialogs(self, body: Message, _) -> dict:

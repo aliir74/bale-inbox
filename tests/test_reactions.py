@@ -163,3 +163,13 @@ def test_a_database_from_the_first_version_is_upgraded(tmp_path):
         assert upgraded.get("offset") == "7"
         assert upgraded.reactions(1, 1) == []
         upgraded.close()
+
+
+@pytest.mark.parametrize("asked", ["GetMessagesReactions", "GetMessageReactionsList"])
+async def test_a_reaction_is_read_again_when_bale_is_busy(world, asked):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    stored = await copied(world, SARA, "Sara", "photo day")
+    world.bale.busy = [asked]
+    await world.bale.react(stored, "❤", SARA.id)
+    await eventually(lambda: world.telegram.chips("photo day") == ["❤ Sara"])
