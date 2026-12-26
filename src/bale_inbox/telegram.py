@@ -17,6 +17,7 @@ UPLOAD_LIMIT = 50 * 1024 * 1024
 PHOTO_LIMIT = 10 * 1024 * 1024
 TEXT_LIMIT = 4096  # UTF-16 code units
 CAPTION_LIMIT = 1024
+ANSWER_LIMIT = 200
 
 
 class TelegramError(Exception):
@@ -113,7 +114,8 @@ class Telegram:
         A message can wait a long time for its turn. `allowed` is asked right before it leaves.
         """
         params = {k: v for k, v in (params or {}).items() if v is not None}
-        paced = method.startswith("send")
+        # Reactions can change many old messages at once, so their edits wait in line too.
+        paced = method.startswith("send") or method == "editMessageReplyMarkup"
         for _ in range(5):
             if paced:
                 await self._pacer.wait()
@@ -276,6 +278,17 @@ class Telegram:
             return "not modified" in error.description
         return True
 
+    async def edit_buttons(
+        self, message_id: int, buttons: list[list[dict[str, str]]], allowed: Allowed | None = None
+    ) -> None:
+        """Replace the buttons and leave the message itself. A message that is gone is fine."""
+        params = {
+            "chat_id": self.owner,
+            "message_id": message_id,
+            "reply_markup": {"inline_keyboard": buttons},
+        }
+        await self._quiet("editMessageReplyMarkup", params, allowed)
+
     async def delete(self, message_id: int) -> None:
         await self._quiet("deleteMessage", {"chat_id": self.owner, "message_id": message_id})
 
@@ -289,14 +302,17 @@ class Telegram:
     async def answer(self, callback_id: str, text: str) -> None:
         await self._quiet("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
 
-    async def _quiet(self, method: str, params: dict[str, Any]) -> None:
+    async def _quiet(
+        self, method: str, params: dict[str, Any], allowed: Allowed | None = None
+    ) -> None:
         """For cosmetic calls: a refusal, such as a message that is gone, does not matter."""
         try:
-            await self.call(method, params)
+            await self.call(method, params, allowed=allowed)
         except TelegramUnavailable:
             raise
-        except TelegramError:
-            pass
+        except TelegramError as error:
+            if error.code in (401, 403) and allowed:  # a revoked token or a blocked bot
+                raise
 
     async def create_topic(self, name: str) -> int:
         topic = await self.call("createForumTopic", {"chat_id": self.owner, "name": name})

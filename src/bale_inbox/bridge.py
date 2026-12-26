@@ -23,7 +23,7 @@ from .bale.session import NoAnswer, NotConnected, Refused
 from .intake import Action, Intake
 from .lanes import Lanes, backoff
 from .log import describe
-from .store import Conversation, Outgoing, Queued, Store, now_ms
+from .store import Chip, Conversation, Outgoing, Queued, Reacted, Store, now_ms
 from .telegram import (
     PHOTO_LIMIT,
     UPLOAD_LIMIT,
@@ -45,6 +45,7 @@ LATE = 10 * 60_000  # a copy that comes this much later shows when the message w
 PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
 CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
 CLOCK_SPREAD = 1000  # Bale's servers may differ this much from the one that tells the time
+REACTIONS_BACK = 50  # look for missed reactions on this many of a chat's newest messages
 LIST_PAGE = 40  # chats on one page of the list
 
 
@@ -87,13 +88,17 @@ class Bridge:
         self.reads = Lanes("read", self._read)
         self.statuses = Lanes("status", self._status, parallel=4)
         self.sweeps = Lanes("sweep", self._sweep, parallel=1)
+        self.reactions = Lanes("reaction", self._react, parallel=2)
         self.removals = Lanes("delete topic", self._remove_topic)  # its keys are topic ids
         self._lanes = (
             self.panels, self.syncs, self.deliveries, self.sends,
-            self.reads, self.statuses, self.sweeps, self.removals,
+            self.reads, self.statuses, self.sweeps, self.reactions, self.removals,
         )  # fmt: skip
         # Announced messages that history did not show yet: {chat: {id: (date, tries)}}
         self._expected: dict[int, dict[int, tuple[int, int]]] = {}
+        # Messages with new reactions: {chat: {id: date}}, and the chats to look through again.
+        self._reacted: dict[int, dict[int, int]] = {}
+        self._recheck: set[int] = set()
         # Everything the owner did in Telegram so far was read. Until then nothing is sent or
         # delivered, because the next update could be an Ignore or a Cancel.
         self._current = False
@@ -117,6 +122,7 @@ class Bridge:
             if self._left_out(conversation.peer):
                 self.store.exclude(conversation.id)
         self.bale.on_hint = self._hint
+        self.bale.on_reacted = self._on_reacted
         self.bale.on_online = self._online
         self.bale.on_rejected = self._rejected
         try:
@@ -154,6 +160,7 @@ class Bridge:
             self.sends.kick(conversation_id)
         for topic_id in self.store.topics_to_delete():
             self.removals.kick(topic_id)
+        self._check_reactions()
         self._show_statuses()
 
     def _show_statuses(self) -> None:
@@ -372,6 +379,7 @@ class Bridge:
             await asyncio.sleep(self._sweep_seconds)
             self.store.tidy()
             self.sweeps.kick(0)
+            self._check_reactions()
 
     async def _read_clock(self) -> int | None:
         """How far Bale's clock is ahead now at most. None if Bale did not tell its time."""
@@ -668,16 +676,7 @@ class Bridge:
         if copy.media and not item.progress and not await self._fetch(item, copy, path):
             return  # it is stored as text now, so the next round shows it
 
-        def allowed() -> bool:
-            current = self.store.conversation(conversation.id)
-            return bool(
-                self._current
-                and current
-                and current.state == "enabled"
-                and current.epoch == conversation.epoch
-                and current.topic_id == topic
-            )
-
+        allowed = self._still(conversation)
         try:
             await self._show_copy(item, copy, path, topic, quoted, allowed)
         except (TelegramUnavailable, TopicGone):
@@ -688,6 +687,21 @@ class Bridge:
             text = "[Telegram could not show this message. Open Bale to see it.]"
             shown = await self.telegram.send_text(text, topic, allowed=allowed)
             self.store.mark_shown(item, topic, shown, item.progress, last=True)
+
+    def _still(self, conversation: Conversation) -> Allowed:
+        """Asked right before a message leaves: is the chat as it was when the work began?"""
+
+        def allowed() -> bool:
+            current = self.store.conversation(conversation.id)
+            return bool(
+                self._current
+                and current
+                and current.state == "enabled"
+                and current.epoch == conversation.epoch
+                and current.topic_id == conversation.topic_id
+            )
+
+        return allowed
 
     async def _fetch(self, item: Queued, copy: render.Copy, path: Path) -> bool:
         """Download the media. If that is impossible, store a line that says so instead."""
@@ -800,6 +814,106 @@ class Bridge:
         except (NoAnswer, NotConnected, Refused):
             pass
         return self.store.name(user_id, max_age=float("inf")) or "Unknown member"
+
+    # ---- reactions ----
+
+    def _on_reacted(self, message_id: int) -> None:
+        """Bale says that someone reacted, or took a reaction back."""
+        if found := self.store.delivered_in(message_id):
+            conversation_id, date = found
+            self._reacted.setdefault(conversation_id, {})[message_id] = date
+            self.reactions.kick(conversation_id)
+
+    def _check_reactions(self) -> None:
+        """Look for reactions that no push announced, for example during an outage."""
+        for conversation in self.store.conversations("enabled"):
+            self._recheck.add(conversation.id)
+            self.reactions.kick(conversation.id)
+
+    async def _react(self, conversation_id: int) -> float | None:
+        """Make the reactions shown in a topic match the ones on Bale."""
+        conversation = self.store.conversation(conversation_id)
+        if not conversation or conversation.state != "enabled":
+            self._reacted.pop(conversation_id, None)
+            self._recheck.discard(conversation_id)
+            return None
+        if conversation.topic_id is None or not self.bale.online or not self._current:
+            return None  # _resume or the next check starts it again
+        pushed = self._reacted.pop(conversation_id, {})
+        recheck = conversation_id in self._recheck
+        self._recheck.discard(conversation_id)
+        try:
+            await self._read_reactions(conversation, pushed, recheck)
+        except (NoAnswer, NotConnected, Refused) as error:
+            if isinstance(error, Refused) and error.final:
+                log.warning("Bale did not show the reactions of a chat (%d)", error.code)
+                return None
+            self._reacted[conversation_id] = pushed | self._reacted.get(conversation_id, {})
+            if recheck:
+                self._recheck.add(conversation_id)
+            return None if isinstance(error, NotConnected) else PAUSE
+        try:
+            for item in self.store.reactions_to_show(conversation):
+                await self._show_reactions(conversation, item)
+        except Withdrawn:
+            return None
+        except TopicGone:
+            self.store.forget_topic(conversation_id, conversation.topic_id)
+            self.panels.kick(conversation_id)
+        except TelegramUnavailable:
+            return PAUSE
+        except TelegramError as error:
+            log.warning("Telegram refused a reaction (%d)", error.code)
+            return 60
+        return None
+
+    async def _read_reactions(
+        self, conversation: Conversation, pushed: dict[int, int], recheck: bool
+    ) -> None:
+        dates = pushed | (self.store.recent(conversation, REACTIONS_BACK) if recheck else {})
+        if not dates:
+            return
+        found = await self.bale.reactions(conversation.peer, list(dates.items()))
+        for message_id, reactions in found.items():
+            if message_id not in dates:
+                continue
+            known = self.store.reactions(conversation.id, message_id)
+            if message_id not in pushed and reactions == [(c.emoji, c.count) for c in known]:
+                continue  # the same as before, so do not ask who reacted
+            chips = []
+            for emoji, count in reactions:
+                users = await self.bale.reactors(
+                    conversation.peer, message_id, dates[message_id], emoji
+                )
+                names = [
+                    "You" if user == self.bale.me else await self._name(user) for user in users
+                ]
+                chips.append(Chip(emoji, count, names))
+            if chips != known:
+                self.store.save_reactions(conversation.id, message_id, chips)
+
+    async def _show_reactions(self, conversation: Conversation, item: Reacted) -> None:
+        """Buttons under a copy. A bot cannot add those to the owner's message, so it replies."""
+        allowed = self._still(conversation)
+        note_id = item.note_id
+        if not item.own:
+            buttons = render.reaction_buttons(item.chips)
+            await self.telegram.edit_buttons(item.telegram_id, buttons, allowed)
+        elif not item.chips:
+            if note_id:
+                await self.telegram.delete(note_id)
+            note_id = None
+        else:
+            text = render.reaction_text(item.chips)
+            if not note_id or not await self.telegram.edit_text(note_id, text):
+                note_id = await self.telegram.send_text(
+                    text,
+                    conversation.topic_id,
+                    reply_to=item.telegram_id,
+                    silent=True,
+                    allowed=allowed,
+                )
+        self.store.reactions_shown(conversation.id, item, note_id)
 
     # ---- Telegram to Bale ----
 

@@ -18,13 +18,24 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .bale.models import BaleMessage, Content, Media, Peer, PeerInfo, Quote
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-SCHEMA = """
+REACTIONS = """
+CREATE TABLE reactions (
+    conversation_id INTEGER NOT NULL REFERENCES conversations (id),
+    bale_id INTEGER NOT NULL,
+    found TEXT NOT NULL,                  -- on Bale: [[emoji, count, [names]]]
+    shown TEXT NOT NULL DEFAULT '[]',     -- the same, as Telegram shows it
+    note_id INTEGER,                      -- the reply that shows them under an owner's message
+    PRIMARY KEY (conversation_id, bale_id)
+);
+"""
+
+SCHEMA = f"""
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE conversations (
@@ -105,7 +116,7 @@ CREATE INDEX outbox_active ON outbox (conversation_id, id)
 CREATE INDEX outbox_status ON outbox (id) WHERE show != shown;
 
 CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, fetched REAL NOT NULL);
-"""
+{REACTIONS}"""
 
 
 @dataclass(slots=True)
@@ -193,6 +204,25 @@ class Outgoing:
     shown: str
 
 
+class Chip(NamedTuple):
+    """One emoji under a message, and who chose it as far as Bale says."""
+
+    emoji: str
+    count: int
+    names: list[str]
+
+
+@dataclass(slots=True)
+class Reacted:
+    """A message whose reactions Telegram does not show correctly yet."""
+
+    bale_id: int
+    chips: list[Chip]
+    telegram_id: int  # the end of its copy
+    own: bool  # the owner wrote it in Telegram, so the bot cannot put buttons under it
+    note_id: int | None
+
+
 def _content(data: dict[str, Any]) -> Content:
     media = data.get("media")
     return Content(data["kind"], data["text"], Media(**media) if media else None)
@@ -228,6 +258,8 @@ class Store:
             self._db.executescript(
                 f"BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             )
+        elif version == 1:
+            self._db.executescript(f"BEGIN; {REACTIONS} PRAGMA user_version = 2; COMMIT;")
         elif version != SCHEMA_VERSION:
             raise RuntimeError(f"Database version {version} is not supported")
         self._cleared = True  # message text was cleared since the last tidy
@@ -817,6 +849,85 @@ class Store:
         )
         return (row["bale_id"], row["date"]) if row else None
 
+    # ---- reactions ----
+
+    def recent(self, conversation: Conversation, limit: int) -> dict[int, int]:
+        """The newest messages of a chat's current topic, as {id: date}."""
+        rows = self._all(
+            "SELECT bale_id, date FROM messages m WHERE conversation_id = ? AND state = 'delivered'"
+            " AND date >= ? AND EXISTS (SELECT 1 FROM links l WHERE l.bale_id = m.bale_id"
+            " AND l.conversation_id = m.conversation_id AND l.topic_id = ?)"
+            " ORDER BY date DESC LIMIT ?",
+            conversation.id,
+            conversation.floor,  # what came before an Ignore stays as it was
+            conversation.topic_id,
+            limit,
+        )
+        return {row["bale_id"]: row["date"] for row in rows}
+
+    def delivered_in(self, bale_id: int) -> tuple[int, int] | None:
+        """The enabled chat that shows this Bale message, and the message's date."""
+        row = self._one(
+            "SELECT c.id, m.date FROM links l"
+            " JOIN conversations c ON c.id = l.conversation_id AND c.topic_id = l.topic_id"
+            " JOIN messages m ON m.conversation_id = c.id AND m.bale_id = l.bale_id"
+            " WHERE l.bale_id = ? AND c.state = 'enabled' AND m.state = 'delivered'"
+            " AND m.date >= c.floor",
+            bale_id,
+        )
+        return (row["id"], row["date"]) if row else None
+
+    def reactions(self, conversation_id: int, bale_id: int) -> list[Chip]:
+        row = self._one(
+            "SELECT found FROM reactions WHERE conversation_id = ? AND bale_id = ?",
+            conversation_id,
+            bale_id,
+        )
+        return _chips(row["found"]) if row else []
+
+    def reactions_at(self, telegram_id: int) -> list[Chip]:
+        """The reactions behind the buttons on a copy."""
+        row = self._one(
+            "SELECT conversation_id, bale_id FROM links WHERE telegram_id = ?", telegram_id
+        )
+        return self.reactions(row["conversation_id"], row["bale_id"]) if row else []
+
+    def save_reactions(self, conversation_id: int, bale_id: int, chips: list[Chip]) -> None:
+        self._run(
+            "INSERT INTO reactions (conversation_id, bale_id, found) VALUES (?, ?, ?)"
+            " ON CONFLICT DO UPDATE SET found = excluded.found",
+            conversation_id,
+            bale_id,
+            json.dumps(chips, ensure_ascii=False),
+        )
+
+    def reactions_to_show(self, conversation: Conversation) -> list[Reacted]:
+        rows = self._all(
+            "SELECT r.bale_id, r.found, r.note_id, MAX(l.telegram_id) AS telegram_id,"
+            " EXISTS (SELECT 1 FROM outbox o WHERE o.bale_id = r.bale_id) AS own"
+            " FROM reactions r JOIN links l"
+            " ON l.conversation_id = r.conversation_id AND l.bale_id = r.bale_id"
+            " WHERE r.conversation_id = ? AND l.topic_id = ? AND r.found != r.shown"
+            " GROUP BY r.bale_id ORDER BY telegram_id",
+            conversation.id,
+            conversation.topic_id,
+        )
+        return [
+            Reacted(
+                r["bale_id"], _chips(r["found"]), r["telegram_id"], bool(r["own"]), r["note_id"]
+            )
+            for r in rows
+        ]
+
+    def reactions_shown(self, conversation_id: int, item: Reacted, note_id: int | None) -> None:
+        self._run(
+            "UPDATE reactions SET shown = ?, note_id = ? WHERE conversation_id = ? AND bale_id = ?",
+            json.dumps(item.chips, ensure_ascii=False),
+            note_id,
+            conversation_id,
+            item.bale_id,
+        )
+
     # ---- Telegram to Bale ----
 
     def enqueue(
@@ -1098,6 +1209,10 @@ class Store:
     def save_names(self, names: dict[int, str]) -> None:
         for user_id, name in names.items():
             self._run("INSERT OR REPLACE INTO users VALUES (?, ?, ?)", user_id, name, time.time())
+
+
+def _chips(data: str) -> list[Chip]:
+    return [Chip(*chip) for chip in json.loads(data)]
 
 
 def _nonce() -> str:

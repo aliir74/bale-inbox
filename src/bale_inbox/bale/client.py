@@ -17,6 +17,8 @@ from aiobale.enums import ChatType, ListLoadMode, SendType
 from aiobale.exceptions import AiobaleError
 from aiobale.methods import (
     GetFullGroup,
+    GetMessageReactionsList,
+    GetMessagesReactions,
     LoadDialogs,
     LoadHistory,
     LoadUsers,
@@ -34,6 +36,7 @@ from aiobale.types import (
     IntValue,
     MessageCaption,
     MessageContent,
+    OtherMessage,
     PhotoExt,
     ShortPeer,
     TextMessage,
@@ -50,9 +53,11 @@ from .models import (
     Media,
     Peer,
     PeerInfo,
+    Reaction,
     parse_dialog,
     parse_group,
     parse_message,
+    parse_reactions,
     parse_user,
 )
 from .session import BaleError, BaleSession, NoAnswer
@@ -101,10 +106,15 @@ class BaleUser:
         max_backoff: float = 60.0,
     ) -> None:
         self.on_hint: Callable[[Hint], None] = lambda hint: None
+        self.on_reacted: Callable[[int], None] = lambda message_id: None
         self.on_online: Callable[[], None] = lambda: None
         self.on_rejected: Callable[[], None] = lambda: None
         self.session = BaleSession(
-            lambda hint: self.on_hint(hint), ws_url, post_url, request_timeout
+            lambda hint: self.on_hint(hint),
+            lambda message_id: self.on_reacted(message_id),
+            ws_url,
+            post_url,
+            request_timeout,
         )
         self._client = Client(session=self.session, session_file=session_file, token=token)
         if not self._client.token or not self._client.id:
@@ -244,6 +254,23 @@ class BaleUser:
             for user_id, info in await self._users(ids[start : start + PAGE]):
                 names[user_id] = info.title
         return names
+
+    async def reactions(
+        self, peer: Peer, messages: list[tuple[int, int]]
+    ) -> dict[int, list[Reaction]]:
+        """Reactions to these messages, given as id and date. An empty list means none."""
+        refs = [OtherMessage(message_id=i, date=date) for i, date in messages]
+        call = GetMessagesReactions(
+            peer=_wire(peer), message_ids=refs, origin_peer=_wire(peer), origin_message_ids=refs
+        )
+        return dict(parse_reactions(raw) for raw in (await self._read(call)).subs(1))
+
+    async def reactors(self, peer: Peer, message_id: int, date: int, emoji: str) -> list[int]:
+        """Who chose this emoji, at most one page."""
+        call = GetMessageReactionsList(
+            peer=_wire(peer), message_id=message_id, date=date, emojy=emoji, page=1, limit=PAGE
+        )
+        return [raw.int(1) for raw in (await self._read(call)).subs(1)]
 
     async def _users(self, ids: list[int]) -> list[tuple[int, PeerInfo]]:
         peers = [InfoPeer(id=i, type=ChatType.PRIVATE) for i in ids]

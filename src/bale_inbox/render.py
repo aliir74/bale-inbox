@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from .bale.models import GROUP, BaleMessage, Content, Media
-from .store import Conversation, Outgoing
+from .store import Chip, Conversation, Outgoing
 from .telegram import CAPTION_LIMIT, TEXT_LIMIT, utf16
 
 Buttons = list[list[dict[str, str]]]
@@ -119,6 +119,25 @@ def note(item: Outgoing) -> tuple[str, Buttons]:
     if status == "unsure":
         return f"⚠️ {item.error}", []
     return f"❌ Not sent. {item.error}", []
+
+
+def reaction_buttons(chips: list[Chip]) -> Buttons:
+    """Reactions under a copy. Telegram gives a bot one reaction, without a name, so buttons it is."""
+    labels = [f"{chip.emoji} {_who(chip, 3)}" for chip in chips]
+    width = 2 if all(len(label) <= 18 for label in labels) else 1
+    row = [button(label, "r") for label in labels]
+    return [row[at : at + width] for at in range(0, len(row), width)]
+
+
+def reaction_text(chips: list[Chip]) -> str:
+    return "\n".join(f"{chip.emoji} {_who(chip, 50)}" for chip in chips)
+
+
+def _who(chip: Chip, most: int) -> str:
+    names = [name if len(name) <= 20 else name[:19] + "…" for name in chip.names[:most]]
+    if (more := chip.count - len(names)) > 0:
+        names.append(f"+{more}" if names else str(more))
+    return ", ".join(names)
 
 
 @dataclass
