@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from conftest import World, eventually
@@ -10,7 +11,7 @@ from fake_bale import FAMILY, ME, OMID, SARA, Stored, document, text
 from fake_telegram import OWNER
 from pb import pb
 
-from bale_inbox import bridge, lanes
+from bale_inbox import bridge, lanes, store
 from bale_inbox.bale.wire import Message
 from bale_inbox.intake import Intake
 from bale_inbox.store import Store
@@ -54,13 +55,13 @@ def edit(world: World, topic: int, message_id: int, **content) -> None:
 async def test_opting_out_stops_a_message_held_by_the_rate_limit(world):
     await world.start()
     topic = await world.sync(SARA, "Sara")
-    world._api._pacer.block(0.6)
+    hold = world.hold()
     await world.bale.write(SARA, SARA.id, SECRET)
-    await eventually(lambda: world.store.counts()["to_telegram"] == 1)
-    await asyncio.sleep(0.1)  # the delivery is now waiting its turn
+    await eventually(lambda: hold.waiting)
     world.telegram.send(topic, "/ignore")
     await eventually(lambda: world.store.by_topic(topic).state == "ignored")
-    await world.quiet(0.9)
+    hold.release()
+    await world.delivered()
     assert SECRET not in world.telegram.everything()
 
 
@@ -227,9 +228,10 @@ async def test_a_quote_does_not_reveal_an_ignored_message(world):
     await ignore(world)
     private = await world.bale.write(SARA, SARA.id, SECRET)
     await resync(world)
-    world._api._pacer.block(0.5)
+    hold = world.hold()
     await world.bale.write(SARA, SARA.id, "about that", quote=private)
     assert SECRET not in str(await eventually(lambda: stored_texts(world)))
+    hold.release()
     await eventually(lambda: "about that" in world.telegram.chat("Sara")[-1])
     assert "only on Bale" in world.telegram.chat("Sara")[-1]
     assert SECRET not in world.telegram.everything()
@@ -257,14 +259,17 @@ async def test_a_caption_that_looks_like_a_command_stays_here(world):
 async def test_a_waiting_delivery_stops_until_the_decisions_are_read(world):
     await world.start()
     topic = await world.sync(SARA, "Sara")
-    world._api._pacer.block(1)
+    hold = world.hold()
     await world.bale.write(SARA, SARA.id, SECRET)
-    await eventually(lambda: world.store.counts()["to_telegram"] == 1)
-    await asyncio.sleep(0.1)  # the delivery is now waiting its turn
-    world.telegram.poll_delay = 1.5
+    await eventually(lambda: hold.waiting)
+    reading = asyncio.Event()
+    world.telegram.gates += [("getUpdates", reading)] * 50
     await world.bale.disconnect()
     await eventually(lambda: not world.bridge._current)
     world.telegram.send(topic, "/ignore")
+    hold.release()  # its turn comes before the decision is read
+    await world.delivered()
+    reading.set()
     await eventually(lambda: world.store.by_topic(topic).state == "ignored")
     await world.quiet()
     assert SECRET not in world.telegram.everything()
@@ -350,23 +355,34 @@ async def test_history_that_cannot_be_paged_is_no_proof(world):
 async def test_waiting_time_starts_when_the_attempt_ends(world, monkeypatch):
     """Bale can accept a message just before the request times out."""
     monkeypatch.setattr(bridge, "_backoff", lambda tries: 0.1)
-    monkeypatch.setattr(bridge, "SETTLE", 0.8)
+    now = int(time.time() * 1000)  # moves only when the test says so
+    for module in (bridge, store):
+        monkeypatch.setattr(module, "now_ms", lambda: now)
     await world.start()
     topic = await world.sync(SARA, "Sara")
     world.bale.push = False
     world.bale.lose_answers = 1
-    accept = world.bale.gates["SendMessage"] = asyncio.Event()
+    send, find, looks = world.user.send, world.user.find_message, []
+
+    async def slow(peer, chat_type, message_id, *rest):
+        nonlocal now
+        world.bale.hidden = {message_id}
+        try:
+            return await send(peer, chat_type, message_id, *rest)
+        finally:
+            now += 60_000
+
+    async def look(*args):
+        looks.append(await find(*args))
+        world.bale.hidden = set()  # history shows it from the next look on
+        return looks[-1]
+
+    monkeypatch.setattr(world.user, "send", slow)
+    monkeypatch.setattr(world.user, "find_message", look)
     message = world.telegram.send(topic, "once")
-    await eventually(lambda: "SendMessage" in world.bale.requests)
-    item = lambda: world.store.outgoing_by_telegram(message)  # noqa: E731
-    world.bale.hidden = {item().bale_id}
-    await asyncio.sleep(0.9)
-    accept.set()
-    await eventually(lambda: item().checks or len(world.bale.sends) > 1)
-    await asyncio.sleep(0.2)
-    world.bale.hidden = set()
     await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
     assert len(world.bale.sends) == 1
+    assert looks[0] is None and looks[-1] is not None
 
 
 async def test_an_unanswered_check_does_not_block_a_new_decision(world, monkeypatch):

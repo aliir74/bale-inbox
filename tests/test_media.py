@@ -137,17 +137,27 @@ async def test_media_waits_while_bale_is_away(world):
         await world.user.upload(world.dir / "y", "y", "text/plain", SARA, 1, "file")
 
 
-async def test_opting_out_during_a_download_shows_nothing(world):
+async def test_opting_out_during_a_download_shows_nothing(world, monkeypatch):
     await world.start()
     await world.sync(SARA, "Sara")
-    download = world.bale.gates["GetNasimFileUrl"] = asyncio.Event()
+    download, started, ignored = world.user.download, asyncio.Event(), asyncio.Event()
+    arrived = []
+
+    async def slow(media, path):
+        started.set()
+        await ignored.wait()
+        await download(media, path)
+        arrived.append(path.read_bytes())
+
+    monkeypatch.setattr(world.user, "download", slow)
     world.bale.files[7] = body("in")
     await world.bale.write(SARA, SARA.id, document(7, "a.jpg", "image/jpeg", 9, {1: SIZE}, "no"))
-    await eventually(lambda: world.bale.requests[-1] == "GetNasimFileUrl")
+    await eventually(started.is_set)
     world.telegram.press(world.telegram.panel("Sara"), "Stop")
     await eventually(lambda: world.telegram.panel("Sara").text.startswith("Ignored"))
-    download.set()
-    await world.quiet()
+    ignored.set()
+    await world.delivered()
+    assert arrived == [body("in")]
     assert world.telegram.chat("Sara") == ["hello"]
     assert not list((world.dir / "media").iterdir())
 
@@ -224,7 +234,7 @@ async def test_owner_media_reaches_bale_intact(world, field, extra, kind, second
     if seconds_at:
         number = {"video": 2, "voice": 3, "gif": 4, "audio": 5}[kind]
         assert ext.sub(number).int(seconds_at) == 4000
-    assert not list((world.dir / "media").iterdir())
+    await eventually(lambda: not list((world.dir / "media").iterdir()))
     await world.quiet()
     assert len(copies(world, "Sara")) == 0, "an own message must not come back as a copy"
 
