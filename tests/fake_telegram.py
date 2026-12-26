@@ -131,7 +131,7 @@ class FakeTelegram:
             m.text if m.kind == "text" else f"<{m.kind}> {m.text}".strip()
             for m in self.shown.values()
             if m.topic == topic
-            and not any(b["callback_data"] != "r" for row in m.buttons for b in row)
+            and not any(b["callback_data"][0] != "r" for row in m.buttons for b in row)
             and not m.text.startswith(("⏳", "❌", "⚠️", "Synced.", "Ignored.", "New message"))
         ]
 
@@ -141,7 +141,7 @@ class FakeTelegram:
     def chips(self, text: str) -> list[str]:
         """The reactions shown under the copy with this text."""
         shown = next(m for m in self.shown.values() if text in m.text)
-        return [b["text"] for row in shown.buttons for b in row if b["callback_data"] == "r"]
+        return [b["text"] for row in shown.buttons for b in row if b["callback_data"][0] == "r"]
 
     def everything(self) -> str:
         """All text and file bytes Telegram has ever been given, for leak checks."""
@@ -270,7 +270,8 @@ class FakeTelegram:
         assert kind != "sticker" or not params.get("caption"), "Telegram drops a sticker's caption"
         body = params.get("text") if kind == "text" else params.get("caption", "")
         if kind == "text":
-            assert body and body.strip(), "Telegram refuses empty text"
+            if not body or not body.strip():
+                raise ValueError("message text is empty")
             assert len(body.encode("utf-16-le")) // 2 <= 4096
         else:
             assert len(body.encode("utf-16-le")) // 2 <= 1024

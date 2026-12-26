@@ -87,7 +87,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 ## Limits
 
 - Edits and deletions are not synced. Editing a message that is still waiting corrects it.
-- Reactions come from Bale only. What you react with in Telegram stays there. If Bale announces no change, the bridge finds it within `SWEEP_SECONDS`, on the newest 50 messages of each chat.
+- Reactions come from Bale only. What you react with in Telegram stays there. If Bale announces no change, the bridge finds it within `SWEEP_SECONDS`, on the newest 50 messages of each chat; if only the person changed and not the number, within about an hour.
 - Profile pictures are not shown. Telegram accepts a bot's own images as topic icons and next to names only if the bot's owner has Telegram Premium.
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
 - Stickers are copied from Bale but cannot be sent. One that needs a label, such as the sender's name in a group, arrives as a photo.

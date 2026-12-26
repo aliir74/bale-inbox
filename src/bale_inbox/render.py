@@ -125,12 +125,17 @@ def reaction_buttons(chips: list[Chip]) -> Buttons:
     """Reactions under a copy. Telegram gives a bot one reaction, without a name, so buttons it is."""
     labels = [f"{chip.emoji} {_who(chip, 3)}" for chip in chips]
     width = 2 if all(len(label) <= 18 for label in labels) else 1
-    row = [button(label, "r") for label in labels]
+    row = [button(label, f"r:{chip.emoji}") for label, chip in zip(labels, chips, strict=True)]
     return [row[at : at + width] for at in range(0, len(row), width)]
 
 
-def reaction_text(chips: list[Chip]) -> str:
-    return "\n".join(f"{chip.emoji} {_who(chip, 50)}" for chip in chips)
+def reaction_text(chips: list[Chip], limit: int = TEXT_LIMIT) -> str:
+    """Name as many people as fit."""
+    for most in range(max((len(chip.names) for chip in chips), default=0), 0, -1):
+        text = "\n".join(f"{chip.emoji} {_who(chip, most)}" for chip in chips)
+        if utf16(text) <= limit:
+            return text
+    return _cut("\n".join(f"{chip.emoji} {chip.count}" for chip in chips), limit)
 
 
 def _who(chip: Chip, most: int) -> str:

@@ -9,8 +9,9 @@ import pytest
 from conftest import eventually
 from fake_bale import FAMILY, ME, OMID, SARA
 
-from bale_inbox import bridge, store
-from bale_inbox.store import Store
+from bale_inbox import bridge, render, store
+from bale_inbox.store import Chip, Store
+from bale_inbox.telegram import TEXT_LIMIT, utf16
 
 
 async def copied(world, peer, name: str, text: str):
@@ -86,14 +87,84 @@ async def test_an_unchanged_reaction_is_not_asked_about_again(world):
     stored = await copied(world, SARA, "Sara", "photo day")
     await world.bale.react(stored, "❤", SARA.id)
     await eventually(lambda: world.telegram.chips("photo day") == ["❤ Sara"])
-    await world.stop()
     world.bale.requests.clear()
-    edits = world.telegram.calls.count("editMessageReplyMarkup")
-    await world.start()
+    world.bridge._check_reactions()
     await eventually(lambda: "GetMessagesReactions" in world.bale.requests)
-    await world.quiet()
+    await eventually(lambda: not world.bridge.reactions._running)
     assert "GetMessageReactionsList" not in world.bale.requests
-    assert world.telegram.calls.count("editMessageReplyMarkup") == edits
+
+
+async def test_a_reaction_that_changed_hands_during_an_outage_is_corrected(world):
+    await world.start()
+    await world.sync(FAMILY, "Family")
+    stored = await copied(world, FAMILY, "Family", "dinner")
+    await world.bale.react(stored, "❤", OMID.id)
+    await eventually(lambda: world.telegram.chips("dinner") == ["❤ Omid"])
+    await world.stop()
+    await world.bale.react(stored, "❤", SARA.id, announce=False)
+    await world.start()
+    await eventually(lambda: world.telegram.chips("dinner") == ["❤ Sara"])
+
+
+async def test_a_name_that_was_missing_is_filled_in_later(world):
+    await world.start()
+    await world.sync(FAMILY, "Family")
+    stored = await copied(world, FAMILY, "Family", "dinner")
+    world.bale.busy = ["LoadUsers"]
+    await world.bale.react(stored, "❤", OMID.id)
+    await eventually(lambda: world.telegram.chips("dinner") == ["❤ Unknown member"])
+    world.bridge._check_reactions()
+    await eventually(lambda: world.telegram.chips("dinner") == ["❤ Omid"])
+
+
+async def test_ignore_stops_a_reaction_that_is_not_shown_yet(world):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    sent = world.telegram.send(topic, "on my way")
+    await eventually(lambda: world.telegram.reactions.get(sent) == "👍")
+    stored = world.bale.chats[SARA][-1]
+    await world.bale.react(stored, "🔥", SARA.id)
+    await eventually(lambda: note(world, sent))
+    world.telegram.down = True  # the next change is known, but cannot be shown
+    await world.bale.react(stored, "❤", SARA.id)
+    await eventually(lambda: "editMessageText" in world.telegram.missed)
+    chat = world.store.by_topic(topic).id
+    world.store.ignore(chat)
+    world.telegram.down = False
+    world.bridge.panels.kick(chat)
+    await eventually(lambda: world.telegram.panel("Sara").text.startswith("Ignored"))
+    await world.quiet()
+    assert note(world, sent).text == "🔥 Sara"
+    world.later(5)  # past the moment from which the chat is synced again
+    world.telegram.press(world.telegram.panel("Sara"), "Sync from now on")
+    await eventually(lambda: world.telegram.panel("Sara").text.startswith("Synced"))
+    await copied(world, SARA, "Sara", "back again")
+    world.bridge._check_reactions()
+    await world.quiet()
+    assert note(world, sent).text == "🔥 Sara", "it is from before Ignore"
+
+
+async def test_reactions_that_telegram_refuses_do_not_hold_up_others(world, monkeypatch):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    monkeypatch.setattr(render, "reaction_text", lambda chips, limit=0: "")  # refused as empty
+    sent = world.telegram.send(topic, "on my way")
+    await eventually(lambda: world.telegram.reactions.get(sent) == "👍")
+    own = world.bale.chats[SARA][-1]
+    stored = await copied(world, SARA, "Sara", "photo day")
+    await world.bale.react(own, "🔥", SARA.id, announce=False)
+    await world.bale.react(stored, "❤", SARA.id, announce=False)
+    world.bridge._check_reactions()
+    await eventually(lambda: world.telegram.chips("photo day") == ["❤ Sara"])
+
+
+def test_a_long_list_of_people_fits_in_one_message():
+    crowd = [Chip(emoji, 60, ["A person with a name"] * 50) for emoji in "❤🔥👍😂"]
+    for limit in (TEXT_LIMIT, 200):
+        text = render.reaction_text(crowd, limit)
+        assert utf16(text) <= limit
+        assert [line[0] for line in text.split("\n")] == list("❤🔥👍😂")
+        assert "A person with a name" in text and "+" in text
 
 
 async def test_an_ignored_chat_shows_no_new_reactions(world):
@@ -120,18 +191,21 @@ async def test_a_reaction_waits_until_telegram_answers_again(world):
     await eventually(lambda: world.telegram.chips("photo day") == ["❤ Sara"])
 
 
-async def test_a_tap_on_a_reaction_says_who_reacted(world, monkeypatch):
+async def test_a_tap_on_a_reaction_says_who_reacted(world):
     people = {5000 + n: f"Person {n}" for n in range(5)}
     world.bale.names |= people
     await world.start()
     await world.sync(FAMILY, "Family")
     stored = await copied(world, FAMILY, "Family", "dinner")
     await world.bale.react(stored, "❤", *people)
-    chips = await eventually(lambda: world.telegram.chips("dinner"))
-    assert chips == ["❤ Person 0, Person 1, Person 2, +2"]
+    await world.bale.react(stored, "😂", OMID.id)
+    expected = ["❤ Person 0, Person 1, Person 2, +2", "😂 Omid"]
+    await eventually(lambda: world.telegram.chips("dinner") == expected)
     shown = next(m for m in world.telegram.shown.values() if "dinner" in m.text)
     world.telegram.press(shown, "❤")
     await eventually(lambda: "❤ " + ", ".join(people.values()) in world.telegram.answers)
+    world.telegram.press(shown, "😂")
+    await eventually(lambda: "😂 Omid" in world.telegram.answers)
 
 
 @pytest.mark.parametrize("asked", ["GetMessagesReactions", "GetMessageReactionsList"])

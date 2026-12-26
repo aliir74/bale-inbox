@@ -45,7 +45,9 @@ LATE = 10 * 60_000  # a copy that comes this much later shows when the message w
 PAUSE = 5.0  # seconds before trying again when Telegram or Bale does not answer
 CLOCK_MARGIN = 10 * 60_000  # tolerated clock difference when looking for a sent message
 CLOCK_SPREAD = 1000  # Bale's servers may differ this much from the one that tells the time
+FULL_CHECK = 3600.0  # seconds between checks that also ask again who reacted
 REACTIONS_BACK = 50  # look for missed reactions on this many of a chat's newest messages
+UNKNOWN = "Unknown member"
 LIST_PAGE = 40  # chats on one page of the list
 
 
@@ -98,7 +100,8 @@ class Bridge:
         self._expected: dict[int, dict[int, tuple[int, int]]] = {}
         # Messages with new reactions: {chat: {id: date}}, and the chats to look through again.
         self._reacted: dict[int, dict[int, int]] = {}
-        self._recheck: set[int] = set()
+        self._recheck: dict[int, bool] = {}  # True asks again who reacted
+        self._full_check_at = float("-inf")
         # Everything the owner did in Telegram so far was read. Until then nothing is sent or
         # delivered, because the next update could be an Ignore or a Cancel.
         self._current = False
@@ -813,7 +816,7 @@ class Bridge:
             self.store.save_names(await self.bale.user_names([user_id]))
         except (NoAnswer, NotConnected, Refused):
             pass
-        return self.store.name(user_id, max_age=float("inf")) or "Unknown member"
+        return self.store.name(user_id, max_age=float("inf")) or UNKNOWN
 
     # ---- reactions ----
 
@@ -825,9 +828,16 @@ class Bridge:
             self.reactions.kick(conversation_id)
 
     def _check_reactions(self) -> None:
-        """Look for reactions that no push announced, for example during an outage."""
+        """Look for reactions that no push announced, for example during an outage.
+
+        Bale tells the counts of many messages at once, but who reacted only one by one. So a
+        reaction that passed from one person to another is looked for less often.
+        """
+        full = time.monotonic() - self._full_check_at >= FULL_CHECK
+        if full:
+            self._full_check_at = time.monotonic()
         for conversation in self.store.conversations("enabled"):
-            self._recheck.add(conversation.id)
+            self._recheck[conversation.id] = full or self._recheck.get(conversation.id, False)
             self.reactions.kick(conversation.id)
 
     async def _react(self, conversation_id: int) -> float | None:
@@ -835,13 +845,12 @@ class Bridge:
         conversation = self.store.conversation(conversation_id)
         if not conversation or conversation.state != "enabled":
             self._reacted.pop(conversation_id, None)
-            self._recheck.discard(conversation_id)
+            self._recheck.pop(conversation_id, None)
             return None
         if conversation.topic_id is None or not self.bale.online or not self._current:
             return None  # _resume or the next check starts it again
         pushed = self._reacted.pop(conversation_id, {})
-        recheck = conversation_id in self._recheck
-        self._recheck.discard(conversation_id)
+        recheck = self._recheck.pop(conversation_id, None)
         try:
             await self._read_reactions(conversation, pushed, recheck)
         except (NoAnswer, NotConnected, Refused) as error:
@@ -849,12 +858,22 @@ class Bridge:
                 log.warning("Bale did not show the reactions of a chat (%d)", error.code)
                 return None
             self._reacted[conversation_id] = pushed | self._reacted.get(conversation_id, {})
-            if recheck:
-                self._recheck.add(conversation_id)
+            if recheck is not None:
+                again = self._recheck.get(conversation_id, False)
+                self._recheck[conversation_id] = recheck or again
             return None if isinstance(error, NotConnected) else PAUSE
         try:
             for item in self.store.reactions_to_show(conversation):
-                await self._show_reactions(conversation, item)
+                try:
+                    await self._show_reactions(conversation, item)
+                except TopicGone:
+                    raise
+                except TelegramError as error:
+                    if error.code != 400:
+                        raise
+                    # It would be refused again, so do not let it hold up the others.
+                    log.warning("Telegram refused the reactions of a message")
+                    self.store.reactions_shown(conversation_id, item, item.note_id)
         except Withdrawn:
             return None
         except TopicGone:
@@ -868,9 +887,11 @@ class Bridge:
         return None
 
     async def _read_reactions(
-        self, conversation: Conversation, pushed: dict[int, int], recheck: bool
+        self, conversation: Conversation, pushed: dict[int, int], recheck: bool | None
     ) -> None:
-        dates = pushed | (self.store.recent(conversation, REACTIONS_BACK) if recheck else {})
+        """`recheck` looks at the recent messages too. True asks again who reacted to them."""
+        recent = {} if recheck is None else self.store.recent(conversation, REACTIONS_BACK)
+        dates = pushed | recent
         if not dates:
             return
         found = await self.bale.reactions(conversation.peer, list(dates.items()))
@@ -878,8 +899,10 @@ class Bridge:
             if message_id not in dates:
                 continue
             known = self.store.reactions(conversation.id, message_id)
-            if message_id not in pushed and reactions == [(c.emoji, c.count) for c in known]:
-                continue  # the same as before, so do not ask who reacted
+            same = reactions == [(c.emoji, c.count) for c in known]
+            named = all(UNKNOWN not in chip.names for chip in known)
+            if same and named and not recheck and message_id not in pushed:
+                continue
             chips = []
             for emoji, count in reactions:
                 users = await self.bale.reactors(
@@ -895,6 +918,8 @@ class Bridge:
     async def _show_reactions(self, conversation: Conversation, item: Reacted) -> None:
         """Buttons under a copy. A bot cannot add those to the owner's message, so it replies."""
         allowed = self._still(conversation)
+        if not allowed():
+            raise Withdrawn
         note_id = item.note_id
         if not item.own:
             buttons = render.reaction_buttons(item.chips)

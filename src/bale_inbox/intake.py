@@ -230,9 +230,10 @@ class Intake:
             answer, actions = self._page_button(message, int(parts[1]))
         elif len(parts) == 3 and parts[0] == "o":
             answer, actions = self._message_button(message, int(parts[1]), parts[2])
-        elif parts == ["r"]:  # a reaction under a copy: say who reacted
-            answer = render.reaction_text(self._store.reactions_at(message["message_id"]))
-            answer = answer if len(answer) <= ANSWER_LIMIT else answer[: ANSWER_LIMIT - 1] + "…"
+        elif len(parts) == 2 and parts[0] == "r":  # a reaction under a copy: say who reacted
+            chips = self._store.reactions_at(message["message_id"])
+            chosen = [chip for chip in chips if chip.emoji == parts[1]]
+            answer = render.reaction_text(chosen, ANSWER_LIMIT) or STALE
         return [*actions, Action("answer", (query["id"], answer))]
 
     def _chat_button(

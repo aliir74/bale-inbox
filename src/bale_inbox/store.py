@@ -907,10 +907,13 @@ class Store:
             " EXISTS (SELECT 1 FROM outbox o WHERE o.bale_id = r.bale_id) AS own"
             " FROM reactions r JOIN links l"
             " ON l.conversation_id = r.conversation_id AND l.bale_id = r.bale_id"
+            " JOIN messages m ON m.conversation_id = r.conversation_id AND m.bale_id = r.bale_id"
             " WHERE r.conversation_id = ? AND l.topic_id = ? AND r.found != r.shown"
+            " AND m.date >= ?"
             " GROUP BY r.bale_id ORDER BY telegram_id",
             conversation.id,
             conversation.topic_id,
+            conversation.floor,
         )
         return [
             Reacted(
