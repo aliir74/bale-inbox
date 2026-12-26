@@ -263,14 +263,23 @@ class BaleUser:
         call = GetMessagesReactions(
             peer=_wire(peer), message_ids=refs, origin_peer=_wire(peer), origin_message_ids=refs
         )
-        return dict(parse_reactions(raw) for raw in (await self._read(call)).subs(1))
+        found = {}
+        for raw in (await self._read(call)).subs(1):
+            with contextlib.suppress(WireError):
+                message_id, chosen = parse_reactions(raw)
+                found[message_id] = chosen
+        return found
 
     async def reactors(self, peer: Peer, message_id: int, date: int, emoji: str) -> list[int]:
         """Who chose this emoji, at most one page."""
         call = GetMessageReactionsList(
             peer=_wire(peer), message_id=message_id, date=date, emojy=emoji, page=1, limit=PAGE
         )
-        return [raw.int(1) for raw in (await self._read(call)).subs(1)]
+        answer = await self._read(call)
+        try:
+            return [raw.int(1) for raw in answer.subs(1)]
+        except WireError:
+            raise NoAnswer("unreadable answer") from None
 
     async def _users(self, ids: list[int]) -> list[tuple[int, PeerInfo]]:
         peers = [InfoPeer(id=i, type=ChatType.PRIVATE) for i in ids]

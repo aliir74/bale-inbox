@@ -269,3 +269,16 @@ async def test_a_reaction_is_read_again_when_bale_is_busy(world, asked):
     world.bale.busy = [asked]
     await world.bale.react(stored, "❤", SARA.id)
     await eventually(lambda: world.telegram.chips("photo day") == ["❤ Sara"])
+
+
+async def test_a_message_that_bale_refuses_does_not_hold_up_others(world):
+    await world.start()
+    await world.sync(SARA, "Sara")
+    first, second, third = [await copied(world, SARA, "Sara", t) for t in ("one", "two", "three")]
+    world.bale.secret = {second.id}
+    for stored in (first, second, third):
+        await world.bale.react(stored, "❤", SARA.id, announce=False)
+    world.bridge._check_reactions()
+    for text in ("one", "three"):
+        await eventually(lambda text=text: world.telegram.chips(text) == ["❤ Sara"])
+    assert world.telegram.chips("two") == []

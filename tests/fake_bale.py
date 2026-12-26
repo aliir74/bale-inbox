@@ -83,6 +83,7 @@ class FakeBale:
     refuse_history: dict[Peer, tuple[int, str]] = field(default_factory=dict)
     gates: dict[str, asyncio.Event] = field(default_factory=dict)  # requests that must wait
     reactions: dict[int, dict[str, list[int]]] = field(default_factory=dict)  # {id: {emoji: who}}
+    secret: set[int] = field(default_factory=set)  # message ids whose reactors are refused
     busy: list[str] = field(default_factory=list)  # requests to turn away once
     url: str = ""
 
@@ -280,6 +281,8 @@ class FakeBale:
         return {2: {1: [self._reaction_row(m) for m in found]}}
 
     async def _GetMessageReactionsList(self, body: Message, _) -> dict:
+        if body.int(2) in self.secret:
+            return {1: {1: 5, 2: "not found"}}
         who = self.reactions.get(body.int(2), {}).get(body.text(4), [])
         return {2: {1: [{1: user, 2: body.text(4), 3: 1} for user in who]}}
 

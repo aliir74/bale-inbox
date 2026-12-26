@@ -856,7 +856,7 @@ class Bridge:
         except (NoAnswer, NotConnected, Refused) as error:
             if isinstance(error, Refused) and error.final:
                 log.warning("Bale did not show the reactions of a chat (%d)", error.code)
-                return None
+                return None  # asking again gets the same answer
             self._reacted[conversation_id] = pushed | self._reacted.get(conversation_id, {})
             if recheck is not None:
                 again = self._recheck.get(conversation_id, False)
@@ -904,14 +904,20 @@ class Bridge:
             if same and named and not recheck and message_id not in pushed:
                 continue
             chips = []
-            for emoji, count in reactions:
-                users = await self.bale.reactors(
-                    conversation.peer, message_id, dates[message_id], emoji
-                )
-                names = [
-                    "You" if user == self.bale.me else await self._name(user) for user in users
-                ]
-                chips.append(Chip(emoji, count, names))
+            try:
+                for emoji, count in reactions:
+                    users = await self.bale.reactors(
+                        conversation.peer, message_id, dates[message_id], emoji
+                    )
+                    names = [
+                        "You" if user == self.bale.me else await self._name(user) for user in users
+                    ]
+                    chips.append(Chip(emoji, count, names))
+            except Refused as error:
+                if not error.final:
+                    raise
+                log.warning("Bale did not say who reacted to a message (%d)", error.code)
+                continue  # the other messages must not wait for this one
             if chips != known:
                 self.store.save_reactions(conversation.id, message_id, chips)
 
