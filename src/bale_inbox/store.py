@@ -886,11 +886,14 @@ class Store:
         return _chips(row["found"]) if row else []
 
     def reactions_at(self, telegram_id: int) -> list[Chip]:
-        """The reactions behind the buttons on a copy."""
+        """What the buttons on a copy show, which can be older than what Bale has."""
         row = self._one(
-            "SELECT conversation_id, bale_id FROM links WHERE telegram_id = ?", telegram_id
+            "SELECT r.shown FROM links l JOIN reactions r"
+            " ON r.conversation_id = l.conversation_id AND r.bale_id = l.bale_id"
+            " WHERE l.telegram_id = ?",
+            telegram_id,
         )
-        return self.reactions(row["conversation_id"], row["bale_id"]) if row else []
+        return _chips(row["shown"]) if row else []
 
     def save_reactions(self, conversation_id: int, bale_id: int, chips: list[Chip]) -> None:
         self._run(

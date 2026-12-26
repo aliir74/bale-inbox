@@ -259,6 +259,7 @@ class Telegram:
         *,
         entities: list[dict[str, Any]] | None = None,
         buttons: list[list[dict[str, str]]] | None = None,
+        allowed: Allowed | None = None,
     ) -> bool:
         """Edit a message of the bot. False if the message is gone."""
         try:
@@ -271,6 +272,7 @@ class Telegram:
                     "entities": entities or None,
                     "reply_markup": {"inline_keyboard": buttons or []},
                 },
+                allowed=allowed,
             )
         except TelegramUnavailable:
             raise
@@ -289,8 +291,9 @@ class Telegram:
         }
         await self._quiet("editMessageReplyMarkup", params, allowed)
 
-    async def delete(self, message_id: int) -> None:
-        await self._quiet("deleteMessage", {"chat_id": self.owner, "message_id": message_id})
+    async def delete(self, message_id: int, allowed: Allowed | None = None) -> None:
+        params = {"chat_id": self.owner, "message_id": message_id}
+        await self._quiet("deleteMessage", params, allowed)
 
     async def react(self, message_id: int, emoji: str | None) -> None:
         reaction = [{"type": "emoji", "emoji": emoji}] if emoji else []

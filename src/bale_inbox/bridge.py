@@ -918,19 +918,17 @@ class Bridge:
     async def _show_reactions(self, conversation: Conversation, item: Reacted) -> None:
         """Buttons under a copy. A bot cannot add those to the owner's message, so it replies."""
         allowed = self._still(conversation)
-        if not allowed():
-            raise Withdrawn
         note_id = item.note_id
         if not item.own:
             buttons = render.reaction_buttons(item.chips)
             await self.telegram.edit_buttons(item.telegram_id, buttons, allowed)
         elif not item.chips:
             if note_id:
-                await self.telegram.delete(note_id)
+                await self.telegram.delete(note_id, allowed)
             note_id = None
         else:
             text = render.reaction_text(item.chips)
-            if not note_id or not await self.telegram.edit_text(note_id, text):
+            if not note_id or not await self.telegram.edit_text(note_id, text, allowed=allowed):
                 note_id = await self.telegram.send_text(
                     text,
                     conversation.topic_id,

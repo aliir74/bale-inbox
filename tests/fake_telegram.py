@@ -40,6 +40,7 @@ class FakeTelegram:
     down: bool = False
     settings: dict = field(default_factory=dict)
     flood: int = 0
+    flood_changes: int = 0  # the same for edits and deletions
     poll_delay: float = 0
     fail_after: int | None = None  # accept this many messages, then fail one
     unfiled: int = 0  # put this many messages outside any topic and leave the topic out
@@ -187,6 +188,10 @@ class FakeTelegram:
         if self.proxy_error and file:
             status, self.proxy_error = self.proxy_error, None
             return web.Response(status=status, text="<html>refused</html>")
+        if self.flood_changes and method in ("editMessageText", "deleteMessage"):
+            self.flood_changes -= 1
+            error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}
+            return web.json_response({**error, "parameters": {"retry_after": 0.5}})
         if self.flood and method.startswith("send"):
             self.flood -= 1
             error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}

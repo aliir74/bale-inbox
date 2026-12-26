@@ -144,6 +144,23 @@ async def test_ignore_stops_a_reaction_that_is_not_shown_yet(world):
     assert note(world, sent).text == "🔥 Sara", "it is from before Ignore"
 
 
+@pytest.mark.parametrize("change", ["edit", "delete"])
+async def test_ignore_stops_a_change_that_waits_for_the_rate_limit(world, change):
+    await world.start()
+    topic = await world.sync(SARA, "Sara")
+    sent = world.telegram.send(topic, "on my way")
+    await eventually(lambda: world.telegram.reactions.get(sent) == "👍")
+    stored = world.bale.chats[SARA][-1]
+    await world.bale.react(stored, "🔥", SARA.id)
+    await eventually(lambda: note(world, sent))
+    world.telegram.flood_changes = 1
+    await world.bale.react(stored, "🔥", *([SARA.id, ME] if change == "edit" else []))
+    await eventually(lambda: world.telegram.flood_changes == 0)
+    world.store.ignore(world.store.by_topic(topic).id)
+    await world.quiet(0.8)
+    assert note(world, sent).text == "🔥 Sara"
+
+
 async def test_reactions_that_telegram_refuses_do_not_hold_up_others(world, monkeypatch):
     await world.start()
     topic = await world.sync(SARA, "Sara")
@@ -206,6 +223,11 @@ async def test_a_tap_on_a_reaction_says_who_reacted(world):
     await eventually(lambda: "❤ " + ", ".join(people.values()) in world.telegram.answers)
     world.telegram.press(shown, "😂")
     await eventually(lambda: "😂 Omid" in world.telegram.answers)
+    chat = world.store.by_topic(world.telegram.topic("Family")).id
+    world.store.save_reactions(chat, stored.id, [Chip("😂", 1, ["Sara"])])  # not shown yet
+    world.telegram.press(shown, "😂")
+    await eventually(lambda: len(world.telegram.answers) >= 3 and not world.telegram.updates)
+    assert "😂 Sara" not in world.telegram.answers, "the answer matches the button"
 
 
 @pytest.mark.parametrize("asked", ["GetMessagesReactions", "GetMessageReactionsList"])
