@@ -9,7 +9,7 @@ Bale Inbox is a self-hosted bridge for reading and replying to Bale conversation
 
 ## How it works
 
-1. When someone writes to you on Bale, the bot creates a Telegram topic with the name of that person or group. It asks whether to sync the chat. The messages stay on Bale until you press **Sync**.
+1. When someone writes to you on Bale, the bot creates a Telegram topic with the name of that person or group, and the icon 💬 for a person or 🗣 for a group. It asks whether to sync the chat. The messages stay on Bale until you press **Sync**.
 2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You press Sync once for each chat; after that, new messages arrive by themselves. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions. **Delete topic** ignores the chat and removes its topic with all copies, after you confirm. The messages stay on Bale, and `/chats` can bring the chat back.
 3. What you send in a synced topic goes out at once from your own Bale account, exactly as written. Use Telegram's Reply to quote a message.
 
@@ -88,7 +88,7 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 
 - Edits and deletions are not synced. Editing a message that is still waiting corrects it.
 - Reactions come from Bale only. What you react with in Telegram stays there. If Bale announces no change, the bridge finds it within `SWEEP_SECONDS`, on the newest 50 messages of each chat; if only the person changed and not the number, within about an hour.
-- Profile pictures are not shown. Telegram accepts a bot's own images as topic icons and next to names only if the bot's owner has Telegram Premium.
+- Profile pictures are not shown, only Telegram's own topic icons. Telegram accepts a bot's own images as topic icons and next to names only if the bot's owner has Telegram Premium.
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
 - Stickers are copied from Bale but cannot be sent. One that needs a label, such as the sender's name in a group, arrives as a photo.
 - Polls and other special types are announced but not copied, and cannot be sent.

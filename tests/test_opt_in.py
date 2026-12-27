@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
+import pytest
 from conftest import eventually
 from fake_bale import A_BOT, CHANNEL, FAMILY, ME, OFFICIAL, OMID, SARA, document
 
@@ -24,6 +25,22 @@ async def test_first_run_offers_no_old_chats(world):
     await world.restart()
     await world.quiet()
     assert world.telegram.topics == {}
+
+
+async def test_topics_get_telegrams_own_icons(world):
+    await world.start()
+    await world.bale.write(SARA, SARA.id, "hello")
+    await world.bale.write(FAMILY, OMID.id, "hello")
+    await eventually(lambda: world.telegram.icons == {"Sara": "💬", "Family": "🗣"})
+
+
+@pytest.mark.parametrize("stock", [None, ("🏠",)])
+async def test_a_topic_opens_without_an_icon_if_it_must(world, stock):
+    world.telegram.stock_icons = stock
+    await world.start()
+    await world.bale.write(SARA, SARA.id, "hello")
+    await eventually(lambda: world.telegram.panel("Sara"))
+    assert world.telegram.icons == {}
 
 
 async def test_nothing_leaks_before_the_choice(world, caplog):

@@ -547,7 +547,9 @@ class Bridge:
                         return None  # never bring back a topic the owner deleted
                     if (wait := self._no_topics_until - time.monotonic()) > 0:
                         return wait
-                    topic = await self.telegram.create_topic(render.topic_name(conversation))
+                    topic = await self.telegram.create_topic(
+                        render.topic_name(conversation), render.topic_icon(conversation)
+                    )
                     self.store.set_topic(conversation_id, topic)
                     created = True
                     continue

@@ -89,6 +89,7 @@ class Telegram:
         self.owner = owner
         self._pacer = pacer or Pacer()
         self._http: aiohttp.ClientSession | None = None
+        self._icons: dict[str, str] | None = None  # Telegram's topic icons, by emoji
 
     async def close(self) -> None:
         if self._http:
@@ -317,9 +318,26 @@ class Telegram:
             if error.code in (401, 403) and allowed:  # a revoked token or a blocked bot
                 raise
 
-    async def create_topic(self, name: str) -> int:
-        topic = await self.call("createForumTopic", {"chat_id": self.owner, "name": name})
+    async def create_topic(self, name: str, icon: str) -> int:
+        params = {
+            "chat_id": self.owner,
+            "name": name,
+            "icon_custom_emoji_id": await self._icon(icon),
+        }
+        topic = await self.call("createForumTopic", params)
         return topic["message_thread_id"]
+
+    async def _icon(self, emoji: str) -> str | None:
+        """The id of a topic icon. A topic without its icon is better than no topic."""
+        if self._icons is None:
+            try:
+                stickers = await self.call("getForumTopicIconStickers")
+                self._icons = {s["emoji"]: s["custom_emoji_id"] for s in stickers}
+            except TelegramUnavailable:
+                raise
+            except TelegramError:
+                return None
+        return self._icons.get(emoji)
 
     async def delete_topic(self, topic: int) -> None:
         """Delete a topic with everything in it."""

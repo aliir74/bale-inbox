@@ -31,6 +31,8 @@ class Shown:
 @dataclass
 class FakeTelegram:
     topics: dict[int, str] = field(default_factory=dict)
+    icons: dict[str, str] = field(default_factory=dict)  # topic name to icon
+    stock_icons: tuple[str, ...] | None = ("💬", "🗣")  # None: Telegram refuses the list
     shown: dict[int, Shown] = field(default_factory=dict)
     reactions: dict[int, str | None] = field(default_factory=dict)
     answers: list[str] = field(default_factory=list)
@@ -217,8 +219,14 @@ class FakeTelegram:
                 return await self._get_updates(params)
             case "getMe":
                 return {"id": 123456789, "is_bot": True, "has_topics_enabled": self.topics_enabled}
+            case "getForumTopicIconStickers":
+                if self.stock_icons is None:
+                    raise ValueError("no icons")
+                return [{"emoji": e, "custom_emoji_id": f"id {e}"} for e in self.stock_icons]
             case "createForumTopic":
                 topic = self._id()
+                if icon := params.get("icon_custom_emoji_id"):
+                    self.icons[params["name"]] = icon.removeprefix("id ")
                 self.topics[topic] = params["name"]
                 return {"message_thread_id": topic, "name": params["name"]}
             case "deleteForumTopic":
