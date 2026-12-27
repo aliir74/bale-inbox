@@ -47,6 +47,11 @@ def topic_name(conversation: Conversation) -> str:
     return conversation.title.strip()[:128] or "Unnamed Bale chat"
 
 
+def topic_icon(conversation: Conversation) -> str:
+    """One of Telegram's own topic icons. A picture as an icon needs Telegram Premium."""
+    return "🗣" if conversation.peer_type == GROUP else "💬"
+
+
 def panel(
     conversation: Conversation, confirming: bool = False, waiting: bool = False
 ) -> tuple[Rich, Buttons]:

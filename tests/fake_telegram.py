@@ -31,6 +31,10 @@ class Shown:
 @dataclass
 class FakeTelegram:
     topics: dict[int, str] = field(default_factory=dict)
+    icons: dict[str, str] = field(default_factory=dict)  # topic name to icon
+    stock_icons: tuple[str, ...] | None = ("💬", "🗣")  # None: Telegram refuses the list
+    icons_down: bool = False  # only the list of icons fails
+    refuse_icon: bool = False
     shown: dict[int, Shown] = field(default_factory=dict)
     reactions: dict[int, str | None] = field(default_factory=dict)
     answers: list[str] = field(default_factory=list)
@@ -188,6 +192,9 @@ class FakeTelegram:
         if self.proxy_error and file:
             status, self.proxy_error = self.proxy_error, None
             return web.Response(status=status, text="<html>refused</html>")
+        if self.icons_down and method == "getForumTopicIconStickers":
+            error = {"ok": False, "error_code": 500, "description": "Internal Server Error"}
+            return web.json_response(error)
         if self.flood_changes and method in ("editMessageText", "deleteMessage"):
             self.flood_changes -= 1
             error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}
@@ -217,8 +224,17 @@ class FakeTelegram:
                 return await self._get_updates(params)
             case "getMe":
                 return {"id": 123456789, "is_bot": True, "has_topics_enabled": self.topics_enabled}
+            case "getForumTopicIconStickers":
+                if self.stock_icons is None:
+                    raise ValueError("no icons")
+                known = [{"emoji": e, "custom_emoji_id": f"id {e}"} for e in self.stock_icons]
+                return [{"file_id": "a sticker without an emoji"}, *known]
             case "createForumTopic":
+                if self.refuse_icon and "icon_custom_emoji_id" in params:
+                    raise ValueError("STICKER_INVALID")
                 topic = self._id()
+                if icon := params.get("icon_custom_emoji_id"):
+                    self.icons[params["name"]] = icon.removeprefix("id ")
                 self.topics[topic] = params["name"]
                 return {"message_thread_id": topic, "name": params["name"]}
             case "deleteForumTopic":
