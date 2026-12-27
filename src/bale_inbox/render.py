@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from .bale.models import GROUP, BaleMessage, Content, Media
-from .store import Chip, Conversation, Outgoing
+from .store import Chip, Conversation, Outgoing, tidy_name
 from .telegram import CAPTION_LIMIT, TEXT_LIMIT, utf16
 
 Buttons = list[list[dict[str, str]]]
@@ -44,7 +44,7 @@ def button(text: str, data: str) -> dict[str, str]:
 
 
 def topic_name(conversation: Conversation) -> str:
-    return conversation.title.strip()[:128] or "Unnamed Bale chat"
+    return tidy_name(conversation.title)[:128] or "Unnamed Bale chat"
 
 
 def topic_icon(conversation: Conversation) -> str:
