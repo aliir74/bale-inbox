@@ -34,6 +34,15 @@ async def test_a_reaction_appears_under_the_copy_with_the_name(world):
     await eventually(lambda: world.telegram.chips("dinner") == ["❤ Omid, You", "😂 Sara"])
 
 
+async def test_extra_spaces_in_names_are_not_shown(world):
+    world.bale.names |= {OMID.id: "Omid  ", SARA.id: "Sara  Irani "}
+    await world.start()
+    await world.sync(SARA, "Sara Irani")
+    stored = await copied(world, SARA, "Sara Irani", "dinner")
+    await world.bale.react(stored, "❤", OMID.id, SARA.id)
+    await eventually(lambda: world.telegram.chips("dinner") == ["❤ Omid, Sara Irani"])
+
+
 async def test_someone_else_takes_over_a_reaction(world):
     await world.start()
     await world.sync(FAMILY, "Family")

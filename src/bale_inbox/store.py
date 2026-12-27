@@ -1210,11 +1210,16 @@ class Store:
         row = self._one(
             "SELECT name FROM users WHERE id = ? AND fetched > ?", user_id, time.time() - max_age
         )
-        return row["name"] if row else None
+        return tidy_name(row["name"]) if row else None
 
     def save_names(self, names: dict[int, str]) -> None:
         for user_id, name in names.items():
             self._run("INSERT OR REPLACE INTO users VALUES (?, ?, ?)", user_id, name, time.time())
+
+
+def tidy_name(name: str) -> str:
+    """Names on Bale can hold extra spaces, such as one after a missing last name."""
+    return " ".join(name.split())
 
 
 def _chips(data: str) -> list[Chip]:
