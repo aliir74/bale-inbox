@@ -40,6 +40,7 @@ class FakeTelegram:
     down: bool = False
     settings: dict = field(default_factory=dict)
     flood: int = 0
+    flood_changes: int = 0  # the same for edits and deletions
     poll_delay: float = 0
     fail_after: int | None = None  # accept this many messages, then fail one
     unfiled: int = 0  # put this many messages outside any topic and leave the topic out
@@ -131,12 +132,17 @@ class FakeTelegram:
             m.text if m.kind == "text" else f"<{m.kind}> {m.text}".strip()
             for m in self.shown.values()
             if m.topic == topic
-            and not m.buttons
+            and not any(b["callback_data"][0] != "r" for row in m.buttons for b in row)
             and not m.text.startswith(("⏳", "❌", "⚠️", "Synced.", "Ignored.", "New message"))
         ]
 
     def notes(self) -> list[Shown]:
         return [m for m in self.shown.values() if m.text.startswith(("⏳", "❌", "⚠️"))]
+
+    def chips(self, text: str) -> list[str]:
+        """The reactions shown under the copy with this text."""
+        shown = next(m for m in self.shown.values() if text in m.text)
+        return [b["text"] for row in shown.buttons for b in row if b["callback_data"][0] == "r"]
 
     def everything(self) -> str:
         """All text and file bytes Telegram has ever been given, for leak checks."""
@@ -182,6 +188,10 @@ class FakeTelegram:
         if self.proxy_error and file:
             status, self.proxy_error = self.proxy_error, None
             return web.Response(status=status, text="<html>refused</html>")
+        if self.flood_changes and method in ("editMessageText", "deleteMessage"):
+            self.flood_changes -= 1
+            error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}
+            return web.json_response({**error, "parameters": {"retry_after": 0.5}})
         if self.flood and method.startswith("send"):
             self.flood -= 1
             error = {"ok": False, "error_code": 429, "description": "Too Many Requests"}
@@ -236,6 +246,12 @@ class FakeTelegram:
             case "deleteMessage":
                 self.shown.pop(params["message_id"], None)
                 return True
+            case "editMessageReplyMarkup":
+                shown = self.shown.get(params["message_id"])
+                if not shown:
+                    raise ValueError("message to edit not found")
+                shown.buttons = params["reply_markup"]["inline_keyboard"]
+                return {"message_id": shown.id}
             case "editMessageText":
                 shown = self.shown.get(params["message_id"])
                 if not shown:
@@ -259,7 +275,8 @@ class FakeTelegram:
         assert kind != "sticker" or not params.get("caption"), "Telegram drops a sticker's caption"
         body = params.get("text") if kind == "text" else params.get("caption", "")
         if kind == "text":
-            assert body and body.strip(), "Telegram refuses empty text"
+            if not body or not body.strip():
+                raise ValueError("message text is empty")
             assert len(body.encode("utf-16-le")) // 2 <= 4096
         else:
             assert len(body.encode("utf-16-le")) // 2 <= 1024

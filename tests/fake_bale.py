@@ -82,6 +82,9 @@ class FakeBale:
     hidden: set[int] = field(default_factory=set)  # message ids that history does not show yet
     refuse_history: dict[Peer, tuple[int, str]] = field(default_factory=dict)
     gates: dict[str, asyncio.Event] = field(default_factory=dict)  # requests that must wait
+    reactions: dict[int, dict[str, list[int]]] = field(default_factory=dict)  # {id: {emoji: who}}
+    secret: set[int] = field(default_factory=set)  # message ids whose reactors are refused
+    busy: list[str] = field(default_factory=list)  # requests to turn away once
     url: str = ""
 
     def __post_init__(self) -> None:
@@ -125,6 +128,24 @@ class FakeBale:
         """The short form Bale can use for the owner's own messages: no content."""
         update = {1: {1: peer.type, 2: peer.id}, 2: stored.id, 3: stored.date}
         await self.broadcast({2: {1: {1: {4: update}, 3: 1, 4: stored.date}}})
+
+    async def react(self, stored: Stored, emoji: str, *who: int, announce: bool = True) -> None:
+        """Set who chose this emoji. Nobody means that the reaction was taken back."""
+        chosen = self.reactions.setdefault(stored.id, {})
+        chosen.pop(emoji, None)
+        if who:
+            chosen[emoji] = list(who)
+        if announce and self.push:
+            peer = next(p for p, messages in self.chats.items() if stored in messages)
+            row = self._reaction_row(stored)
+            update = {1: {1: 1, 2: peer.id}, 2: stored.id, 3: row.get(3, []), 4: stored.date}
+            await self.broadcast({2: {1: {4: stored.date, 5: {9: update}}}})
+
+    def _reaction_row(self, stored: Stored) -> dict:
+        chosen = self.reactions.get(stored.id, {})
+        # Bale does not reliably say who reacted here, so the names are left out.
+        rows = [{2: emoji, 3: {1: len(who)}} for emoji, who in chosen.items()]
+        return {1: stored.id, 2: stored.date, **({3: rows} if rows else {})}
 
     async def broadcast(self, frame: dict) -> None:
         for socket in list(self.sockets):
@@ -203,6 +224,9 @@ class FakeBale:
         self.requests.append(method)
         if gate := self.gates.get(method):
             await gate.wait()
+        if method in self.busy:
+            self.busy.remove(method)
+            return {1: {1: 14, 2: "unavailable"}}
         return await getattr(self, f"_{method}")(body, socket)
 
     async def _LoadDialogs(self, body: Message, _) -> dict:
@@ -249,6 +273,18 @@ class FakeBale:
         if group == CHANNEL.id:
             return {2: {1: {1: group, 3: "News", 7: 1, 10: 9, 18: {1: 3}}}}
         return {2: {1: {1: group, 3: "Family", 7: 0, 10: 5, 18: {1: 2}}}}
+
+    async def _GetMessagesReactions(self, body: Message, _) -> dict:
+        peer = Peer(body.sub(1).int(1), body.sub(1).int(2))
+        asked = {(ref.int(2), ref.int(1)) for ref in body.subs(2)}
+        found = [m for m in self.chats.get(peer, []) if (m.id, m.date) in asked]
+        return {2: {1: [self._reaction_row(m) for m in found]}}
+
+    async def _GetMessageReactionsList(self, body: Message, _) -> dict:
+        if body.int(2) in self.secret:
+            return {1: {1: 5, 2: "not found"}}
+        who = self.reactions.get(body.int(2), {}).get(body.text(4), [])
+        return {2: {1: [{1: user, 2: body.text(4), 3: 1} for user in who]}}
 
     async def _SendMessage(self, body: Message, socket) -> dict | None:
         if self.lose_requests:

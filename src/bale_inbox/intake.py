@@ -10,10 +10,11 @@ from __future__ import annotations
 import logging
 from typing import Any, NamedTuple
 
+from . import render
 from .bale.client import new_message_id
 from .log import describe
 from .store import Conversation, Store
-from .telegram import DOWNLOAD_LIMIT
+from .telegram import ANSWER_LIMIT, DOWNLOAD_LIMIT
 
 log = logging.getLogger(__name__)
 
@@ -229,6 +230,10 @@ class Intake:
             answer, actions = self._page_button(message, int(parts[1]))
         elif len(parts) == 3 and parts[0] == "o":
             answer, actions = self._message_button(message, int(parts[1]), parts[2])
+        elif len(parts) == 2 and parts[0] == "r":  # a reaction under a copy: say who reacted
+            chips = self._store.reactions_at(message["message_id"])
+            chosen = [chip for chip in chips if chip.emoji == parts[1]]
+            answer = render.reaction_text(chosen, ANSWER_LIMIT) or STALE
         return [*actions, Action("answer", (query["id"], answer))]
 
     def _chat_button(

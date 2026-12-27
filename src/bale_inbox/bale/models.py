@@ -66,6 +66,13 @@ class Hint:
     service: bool = False
 
 
+class Reaction(NamedTuple):
+    """One emoji under a message. Bale leaves out who chose it, so that is a separate request."""
+
+    emoji: str
+    count: int
+
+
 @dataclass(frozen=True, slots=True)
 class Dialog:
     peer: Peer
@@ -175,6 +182,24 @@ def parse_update(message: Message) -> Hint | None:
     if own := message.sub(4):  # sent by this account on another device
         return Hint(parse_peer(own.sub(1)), own.int(2), own.loose_int(3), None)
     return None
+
+
+def parse_reacted(message: Message) -> int | None:
+    """The message whose reactions changed, from a pushed update.
+
+    aiobale does not know this update. These numbers were read from live pushes.
+    """
+    changed = message.sub(9)
+    return changed.int(2) if changed else None
+
+
+def parse_reactions(message: Message) -> tuple[int, list[Reaction]]:
+    """A message's id and its reactions, in an order that does not depend on Bale's."""
+    found = []
+    for raw in message.subs(3):
+        if (emoji := raw.text(2)) and (count := raw.loose_int(3)) > 0:
+            found.append(Reaction(emoji, count))
+    return message.int(1), sorted(found, key=lambda r: (-r.count, r.emoji))
 
 
 def _update_peer(message: Message | None) -> Peer:

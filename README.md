@@ -13,7 +13,7 @@ Bale Inbox is a self-hosted bridge for reading and replying to Bale conversation
 2. **Sync** copies the waiting messages and everything after them into the topic. **Ignore** keeps the chat on Bale and does not ask again. You press Sync once for each chat; after that, new messages arrive by themselves. You can change the choice at any time. Ignoring a synced chat also cancels everything that is still waiting, in both directions. **Delete topic** ignores the chat and removes its topic with all copies, after you confirm. The messages stay on Bale, and `/chats` can bring the chat back.
 3. What you send in a synced topic goes out at once from your own Bale account, exactly as written. Use Telegram's Reply to quote a message.
 
-Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Stickers arrive from Bale too. Messages you send from the Bale app appear in the topic too. A copy that comes more than ten minutes late shows when the message was written, and when several messages arrive together only the newest makes a sound. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
+Text, photos, videos, GIFs, voice messages, audio and files work in both directions. Stickers arrive from Bale too. Messages you send from the Bale app appear in the topic too. Reactions on Bale appear as buttons under the copy, with names; tap one for the full list. For a message you sent from Telegram they arrive as a silent reply, because a bot cannot add buttons to your message. A copy that comes more than ten minutes late shows when the message was written, and when several messages arrive together only the newest makes a sound. Chats that existed before the first start are offered only when a new message arrives. Bots, channels and accounts with Bale's official badge are never offered.
 
 Your message shows its state:
 
@@ -81,12 +81,14 @@ Set `BALE_INBOX_HOME` to use another folder than `~/.bale-inbox`. Run one bridge
 - **Names reach Telegram before you choose.** The topic is named after the person or group. Message text and media are not copied before Sync. With `AUTO_SYNC_PEOPLE=yes`, messages from anyone who writes to you, strangers too, are copied without asking.
 - **The Bale client is unofficial.** The bridge uses [aiobale](https://github.com/aminmadaniofficial/aiobale), pinned to one commit. Bale could limit or block an account that uses it.
 - **`session.bale` gives full access to your Bale account**, and the bot token gives access to the bot chat. Never share or commit `~/.bale-inbox`. To revoke access, end the linked device in Bale and reset the token in BotFather.
-- **Stored on the Mac:** ids, dates, names, choices and queues. Message text is cleared after delivery, and the database file is rewritten within minutes so that no trace stays in it. The text of a failed message stays until you dismiss it. Media files are deleted after each transfer. The bridge writes no message text to its log.
+- **Stored on the Mac:** ids, dates, names, reactions, choices and queues. Message text is cleared after delivery, and the database file is rewritten within minutes so that no trace stays in it. The text of a failed message stays until you dismiss it. Media files are deleted after each transfer. The bridge writes no message text to its log.
 - **Anyone who can use your Telegram account can write from your Bale account** in synced chats.
 
 ## Limits
 
-- Edits, deletions and reactions are not synced. Editing a message that is still waiting corrects it.
+- Edits and deletions are not synced. Editing a message that is still waiting corrects it.
+- Reactions come from Bale only. What you react with in Telegram stays there. If Bale announces no change, the bridge finds it within `SWEEP_SECONDS`, on the newest 50 messages of each chat; if only the person changed and not the number, within about an hour.
+- Profile pictures are not shown. Telegram accepts a bot's own images as topic icons and next to names only if the bot's owner has Telegram Premium.
 - Telegram bots can fetch files up to 20 MB and send files up to 50 MB. Larger ones are named in the topic but not copied.
 - Stickers are copied from Bale but cannot be sent. One that needs a label, such as the sender's name in a group, arrives as a photo.
 - Polls and other special types are announced but not copied, and cannot be sent.
@@ -119,6 +121,7 @@ Checked with real accounts: login and connections of up to two hours from outsid
 These points come from aiobale's source and Telegram's documentation, and still need a check:
 
 - Whether Bale ignores a second message with an id it already has. The bridge does not rely on it, but it would make retries safer.
+- Whether Bale announces other people's reactions in the same way as your own. If not, the regular check finds them.
 - Which update announces your own messages from another device.
 - Whether history can show a message much later than newer ones. The bridge reads two minutes back again each time. A message that appears later than that could be missed, or covered by a read mark.
 - Whether a read mark with a date covers only messages up to that date.

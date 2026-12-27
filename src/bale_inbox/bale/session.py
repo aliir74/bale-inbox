@@ -14,7 +14,7 @@ from aiobale.client.session.aiohttp import AiohttpSession
 from aiobale.client.session.base import BALE_URL, BALE_WS
 from aiobale.types import IntValue, Request
 
-from .models import Hint, parse_update
+from .models import Hint, parse_reacted, parse_update
 from .wire import Message, WireError
 
 log = logging.getLogger(__name__)
@@ -55,12 +55,13 @@ class BaleSession(AiohttpSession):
     def __init__(
         self,
         on_hint: Callable[[Hint], None],
+        on_reacted: Callable[[int], None],
         ws_url: str = BALE_WS,
         post_url: str = BALE_URL,
         timeout: float = REQUEST_TIMEOUT,
     ) -> None:
         super().__init__(ws_url=ws_url, post_url=post_url, timeout=timeout)
-        self._on_hint = on_hint
+        self._on_hint, self._on_reacted = on_hint, on_reacted
         self._ping_number = 0
 
     async def connect(self, token: str) -> None:
@@ -115,6 +116,9 @@ class BaleSession(AiohttpSession):
                 hint = parse_update(event) if event else None
                 if hint:
                     self._on_hint(hint)
+                other = body.sub(5) if body else None  # updates of a second kind
+                if other and (message_id := parse_reacted(other)):
+                    self._on_reacted(message_id)
             elif pong := envelope.sub(4):
                 self._resolve(f"ping_{pong.int(1)}", pong)
         except WireError:
