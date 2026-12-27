@@ -34,9 +34,13 @@ async def test_topics_get_telegrams_own_icons(world):
     await eventually(lambda: world.telegram.icons == {"Sara": "💬", "Family": "🗣"})
 
 
-@pytest.mark.parametrize("stock", [None, ("🏠",)])
-async def test_a_topic_opens_without_an_icon_if_it_must(world, stock):
-    world.telegram.stock_icons = stock
+@pytest.mark.parametrize(
+    "trouble",
+    [{"stock_icons": None}, {"stock_icons": ("🏠",)}, {"icons_down": True}, {"refuse_icon": True}],
+)
+async def test_a_topic_opens_without_an_icon_if_it_must(world, trouble):
+    for name, value in trouble.items():
+        setattr(world.telegram, name, value)
     await world.start()
     await world.bale.write(SARA, SARA.id, "hello")
     await eventually(lambda: world.telegram.panel("Sara"))

@@ -89,7 +89,7 @@ class Telegram:
         self.owner = owner
         self._pacer = pacer or Pacer()
         self._http: aiohttp.ClientSession | None = None
-        self._icons: dict[str, str] | None = None  # Telegram's topic icons, by emoji
+        self._icons: dict[str | None, str | None] | None = None  # Telegram's topic icons, by emoji
 
     async def close(self) -> None:
         if self._http:
@@ -319,24 +319,24 @@ class Telegram:
                 raise
 
     async def create_topic(self, name: str, icon: str) -> int:
-        params = {
-            "chat_id": self.owner,
-            "name": name,
-            "icon_custom_emoji_id": await self._icon(icon),
-        }
-        topic = await self.call("createForumTopic", params)
-        return topic["message_thread_id"]
+        """Open a topic. One without its icon is better than none."""
+        params = {"chat_id": self.owner, "name": name}
+        if icon_id := await self._icon(icon):
+            with_icon = {**params, "icon_custom_emoji_id": icon_id}
+            try:
+                return (await self.call("createForumTopic", with_icon))["message_thread_id"]
+            except TelegramError as error:
+                if error.code != 400:
+                    raise
+        return (await self.call("createForumTopic", params))["message_thread_id"]
 
     async def _icon(self, emoji: str) -> str | None:
-        """The id of a topic icon. A topic without its icon is better than no topic."""
         if self._icons is None:
             try:
                 stickers = await self.call("getForumTopicIconStickers")
-                self._icons = {s["emoji"]: s["custom_emoji_id"] for s in stickers}
-            except TelegramUnavailable:
-                raise
             except TelegramError:
-                return None
+                return None  # the next topic asks again
+            self._icons = {s.get("emoji"): s.get("custom_emoji_id") for s in stickers}
         return self._icons.get(emoji)
 
     async def delete_topic(self, topic: int) -> None:
