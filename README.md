@@ -6,7 +6,7 @@
 >
 > An account running this bridge received a warning from Bale that continued automation would lead to a permanent ban. Bale did not identify the specific program or action that triggered it.
 >
-> Avoid running the bridge on a personal account. If you already run it, stop the service, disable automatic restarts, and end its session in Bale under **Settings → Privacy and Security → Connected Devices**. Use Bale’s official bot API for bot development.
+> Avoid running the bridge on a personal account. If you already run it, stop the service, disable automatic restarts, and end its session in Bale in the list of connected devices under privacy and security settings. Use Bale’s official bot API for bot development.
 
 [![GitHub Sponsors](https://img.shields.io/badge/sponsor-30363D?style=for-the-badge&logo=GitHub-Sponsors&logoColor=#EA4AAA)](https://github.com/sponsors/aliir74)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/aliir74)
@@ -133,7 +133,7 @@ These points come from aiobale's source and Telegram's documentation, and still 
 - Which update announces your own messages from another device.
 - Whether history can show a message much later than newer ones. The bridge reads two minutes back again each time. A message that appears later than that could be missed, or covered by a read mark.
 - Whether a read mark with a date covers only messages up to that date.
-- Sending quoted replies, sending to large groups, and media length and previews in the Bale apps.
+- Delivery of text, quoted replies, and attachments in the receiving Bale app, including in large groups. The bridge recorded seven sends, but it clears the text and file details after sending.
 - Bale's text length limit and error codes.
 - Whether the servers that date messages always agree with Bale's web server within a second. The start of a chat that is synced again depends on it.
 - Whether the official badge covers every service account. Add missed ones to `BALE_EXCLUDED_USER_IDS`.
