@@ -122,11 +122,15 @@ async def test_run_does_not_hide_an_unknown_failure(config, monkeypatch):
 @pytest.fixture
 def account(tmp_path, monkeypatch):
     """An invented Bale account that accepts one code and one password."""
+    from secrets import token_hex
+
+    challenge = token_hex(12)
     account = SimpleNamespace(
+        challenge=challenge,
         start_phone_auth=AsyncMock(return_value=SimpleNamespace(transaction_hash="hash")),
         validate_password=AsyncMock(return_value=object()),
         session=SimpleNamespace(close=AsyncMock()),
-        typed=iter([" 12345 ", "secret"]),
+        typed=iter([" 12345 ", challenge]),
     )
 
     async def validate_code(code: str, transaction_hash: str) -> object:
@@ -161,7 +165,7 @@ async def test_login_asks_for_the_password_only_if_bale_does(account, tmp_path):
 
     account.validate_password.side_effect = validate_password
     await cli._login(tmp_path)
-    account.validate_password.assert_awaited_once_with("secret", "hash")
+    account.validate_password.assert_awaited_once_with(account.challenge, "hash")
 
 
 async def test_login_needs_a_phone_number(account, tmp_path, monkeypatch):
