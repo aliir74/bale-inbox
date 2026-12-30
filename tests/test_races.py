@@ -402,19 +402,41 @@ async def test_an_unanswered_check_does_not_block_a_new_decision(world, monkeypa
 
 async def test_late_history_does_not_cause_a_second_send(world, monkeypatch):
     monkeypatch.setattr(bridge, "_backoff", lambda tries: 0.1)
-    monkeypatch.setattr(bridge, "SETTLE", 1.5)
+    monkeypatch.setattr(bridge, "SETTLE", 60)
     await world.start()
     topic = await world.sync(SARA, "Sara")
     world.bale.push = False
     world.bale.lose_answers = 1
+    # Hide the stored message for exactly one lookup. Advance the retry
+    # without depending on the test process waking up before SETTLE.
+    send, find = world.user.send, world.user.find_message
+    postpone = world.bridge._check_later
+    lookups = []
+
+    async def hidden_send(peer, chat_type, message_id, *rest):
+        # Background sync also reads history, including during reconnect.
+        world.bale.hidden.add(message_id)
+        return await send(peer, chat_type, message_id, *rest)
+
+    async def delayed_history(peer, message_id, since):
+        if lookups:
+            world.bale.hidden.discard(message_id)
+        result = await find(peer, message_id, since)
+        lookups.append(result)
+        return result
+
+    monkeypatch.setattr(world.user, "send", hidden_send)
+
+    def retry_soon(item, delay):
+        assert 0 < delay <= bridge.SETTLE
+        postpone(item, 0.01)
+
+    monkeypatch.setattr(world.user, "find_message", delayed_history)
+    monkeypatch.setattr(world.bridge, "_check_later", retry_soon)
     message = world.telegram.send(topic, "once")
-    await eventually(lambda: world.bale.sends)
-    world.bale.hidden = {world.bale.sends[0][2]}
-    item = lambda: world.store.outgoing_by_telegram(message)  # noqa: E731
-    await eventually(lambda: item().checks or len(world.bale.sends) > 1)
-    await asyncio.sleep(0.1)  # the first lookup found nothing
-    world.bale.hidden = set()
     await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
+    await eventually(lambda: len(lookups) == 2, 15)
+    assert len(lookups) == 2 and lookups[0] is None and lookups[1] is not None
     assert len(world.bale.sends) == 1
 
 

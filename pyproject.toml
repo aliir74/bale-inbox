@@ -15,7 +15,14 @@ dependencies = [
 bale-inbox = "bale_inbox.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.6"]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.6",
+    "ruff>=0.6",
+    "ty>=1.5.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -45,3 +52,8 @@ ignore = ["E501", "ASYNC109", "ASYNC240", "ASYNC250"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/bale_inbox/cli.py" = ["T20"]
+
+[tool.coverage.report]
+# Count code even if it includes a coverage suppression comment.
+exclude_lines = ['^if TYPE_CHECKING:$', '^\s*\.\.\.\s*$']
+partial_branches = []

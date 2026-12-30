@@ -16,6 +16,8 @@ from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any, NoReturn
 
+from aiobale.types import MessageContent
+
 from . import render
 from .bale.client import BaleUser, TooLong, media_content, text_content
 from .bale.models import GROUP, USER, Dialog, Hint, Media, Peer, PeerInfo
@@ -267,7 +269,8 @@ class Bridge:
             self._spawn(self._send_chats(args[0]))
         elif kind == "refresh_chats":
             self._spawn(self._refresh_chats())
-        elif kind == "report":
+        else:
+            assert kind == "report", kind
             self._spawn(self._say(self._report(), args[0], None))
 
     async def _say(self, text: str, topic: int | None, reply_to: int | None) -> None:
@@ -643,7 +646,8 @@ class Bridge:
                 if notice:  # it explains the messages after it
                     await self._say(notice, conversation.topic_id, None)
                     self.store.told(conversation_id, notice)
-                elif item:
+                else:
+                    assert item  # one of the two is there
                     await self._deliver_one(conversation, item, path)
             except _Later as later:
                 return later.delay
@@ -1062,7 +1066,9 @@ class Bridge:
         self.store.postpone(item.id, "uncertain", delay, "checking", check=True)
         raise _Later(delay)
 
-    async def _media(self, item: Outgoing, file: dict[str, Any], peer: Peer, chat_type: int):
+    async def _media(
+        self, item: Outgoing, file: dict[str, Any], peer: Peer, chat_type: int
+    ) -> MessageContent | None:
         """Move a file from Telegram to Bale's storage. None if that failed for good."""
         media = Media(**json.loads(item.uploaded)) if item.uploaded else None
         if media is None:

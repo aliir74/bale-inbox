@@ -162,14 +162,17 @@ async def test_a_refused_deletion_is_reported_and_the_chat_stays_off(world):
     assert world.bale.sends == [] and world.store.topics_to_delete() == []
 
 
-async def test_a_refusal_is_told_even_if_telegram_loses_the_first_try(world):
+async def test_a_refusal_is_told_even_if_telegram_loses_the_first_try(world, monkeypatch):
+    monkeypatch.setattr(bridge, "PAUSE", 60)  # the second try comes only after the restart
     await world.start()
     topic = await world.sync(SARA, "Sara")
     world.telegram.refuse_delete = True
     await ask(world, "Sara")
     world.telegram.fail_after = 0
     world.telegram.press(world.telegram.panel("Sara"), "Delete topic")
-    await eventually(lambda: world.store.deletion_refused(topic))
+    await eventually(lambda: world.telegram.fail_after is None)  # the first try is lost
+    assert world.store.deletion_refused(topic)
+    monkeypatch.setattr(bridge, "PAUSE", 0.2)
     await world.restart()
     warnings = lambda: [m for m in world.telegram.shown.values() if "Delete it yourself" in m.text]  # noqa: E731
     await eventually(warnings)

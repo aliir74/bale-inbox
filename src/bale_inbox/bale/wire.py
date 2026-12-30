@@ -8,6 +8,10 @@ Reading each field by its known type avoids the guess.
 
 from __future__ import annotations
 
+# Message has methods named int and bytes, which hide the types in its annotations.
+_Int = int
+_Bytes = bytes
+
 
 class WireError(ValueError):
     """The bytes are not a valid protobuf message."""
@@ -36,7 +40,7 @@ class Message:
 
     __slots__ = ("_fields",)
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: _Bytes) -> None:
         self._fields: dict[int, list[int | bytes]] = {}
         data = bytes(data)
         pos = 0
@@ -62,35 +66,35 @@ class Message:
             self._fields.setdefault(number, []).append(value)
 
     @property
-    def numbers(self) -> list[int]:
+    def numbers(self) -> list[_Int]:
         return sorted(self._fields)
 
-    def has(self, number: int) -> bool:
+    def has(self, number: _Int) -> bool:
         return number in self._fields
 
-    def int(self, number: int) -> int:
+    def int(self, number: _Int) -> _Int:
         value = self._fields.get(number, [0])[-1]
         return value if isinstance(value, int) else 0
 
-    def bytes(self, number: int) -> bytes:
+    def bytes(self, number: _Int) -> _Bytes:
         value = self._fields.get(number, [b""])[-1]
         return value if isinstance(value, bytes) else b""
 
-    def text(self, number: int) -> str:
+    def text(self, number: _Int) -> str:
         return self.bytes(number).decode("utf-8", errors="replace")
 
-    def sub(self, number: int) -> Message | None:
+    def sub(self, number: _Int) -> Message | None:
         value = self._fields.get(number, [None])[-1]
         return Message(value) if isinstance(value, bytes) else None
 
-    def subs(self, number: int) -> list[Message]:
+    def subs(self, number: _Int) -> list[Message]:
         return [Message(v) for v in self._fields.get(number, []) if isinstance(v, bytes)]
 
     # Bale wraps optional scalars as {1: value}. Which profile fields are wrapped is only
     # known from aiobale's clean-up code, so these two accept both forms. They are used for
     # names and flags, never for message text.
 
-    def loose_int(self, number: int) -> int:
+    def loose_int(self, number: _Int) -> _Int:
         value = self._fields.get(number, [0])[-1]
         if isinstance(value, int):
             return value
@@ -99,7 +103,7 @@ class Message:
         except WireError:
             return 0
 
-    def loose_text(self, number: int) -> str:
+    def loose_text(self, number: _Int) -> str:
         raw = self.bytes(number)
         if raw[:1] == b"\n":  # tag of a length-delimited field 1
             try:

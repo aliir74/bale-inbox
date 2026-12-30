@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import accumulate
 from typing import Any
 
 from .bale.models import GROUP, BaleMessage, Content, Media
@@ -234,12 +235,8 @@ def text_parts(head: Rich, body: str) -> list[tuple[Rich, int]]:
 def _cut(text: str, room: int) -> str:
     if utf16(text) <= room:
         return text
-    used = end = 0
-    for char in text:
-        used += 2 if ord(char) > 0xFFFF else 1
-        if used > room:
-            break
-        end += 1
+    lengths = accumulate(2 if ord(char) > 0xFFFF else 1 for char in text)
+    end = sum(length <= room for length in lengths)
     for mark in ("\n", " "):
         at = text.rfind(mark, end // 2, end)
         if at > 0:
