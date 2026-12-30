@@ -10,6 +10,9 @@ import logging
 import re
 import sys
 import traceback
+from types import TracebackType
+
+ExcInfo = tuple[type[BaseException], BaseException, TracebackType | None] | tuple[None, None, None]
 
 _SECRETS = re.compile(
     r"(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}"  # Telegram bot token, also inside a URL
@@ -24,8 +27,8 @@ def describe(error: BaseException) -> str:
 
 
 class SafeFormatter(logging.Formatter):
-    def formatException(self, ei) -> str:  # noqa: N802 (logging's name)
-        return describe(ei[1]) if ei and ei[1] else ""
+    def formatException(self, ei: ExcInfo) -> str:  # noqa: N802 (logging's name)
+        return describe(ei[1]) if ei[1] else ""
 
     def format(self, record: logging.LogRecord) -> str:
         return _SECRETS.sub("<redacted>", super().format(record))

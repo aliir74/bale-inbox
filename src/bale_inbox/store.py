@@ -14,7 +14,7 @@ import os
 import secrets
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -278,7 +278,7 @@ class Store:
             self._cleared = False
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Generator[None]:
         if self._db.in_transaction:  # nested use joins the outer transaction
             yield
             return
@@ -298,6 +298,11 @@ class Store:
 
     def _all(self, sql: str, *args: Any) -> list[sqlite3.Row]:
         return self._db.execute(sql, args).fetchall()
+
+    def _count(self, sql: str) -> int:
+        row = self._one(sql)
+        assert row  # COUNT always answers with one row
+        return row[0]
 
     # ---- meta ----
 
@@ -1197,11 +1202,11 @@ class Store:
             r[0]: r[1]
             for r in self._all("SELECT state, COUNT(*) FROM conversations GROUP BY state")
         }
-        found["to_bale"] = self._one(
+        found["to_bale"] = self._count(
             "SELECT COUNT(*) FROM outbox WHERE state IN ('queued', 'sending', 'uncertain')"
-        )[0]
-        found["failed"] = self._one("SELECT COUNT(*) FROM outbox WHERE state = 'failed'")[0]
-        found["to_telegram"] = self._one("SELECT COUNT(*) FROM messages WHERE state = 'queued'")[0]
+        )
+        found["failed"] = self._count("SELECT COUNT(*) FROM outbox WHERE state = 'failed'")
+        found["to_telegram"] = self._count("SELECT COUNT(*) FROM messages WHERE state = 'queued'")
         return found
 
     # ---- names ----

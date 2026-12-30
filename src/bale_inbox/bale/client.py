@@ -9,13 +9,15 @@ import random
 import secrets
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 from aiobale import Client
 from aiobale.client.session.base import BALE_URL, BALE_WS
-from aiobale.enums import ChatType, ListLoadMode, SendType
+from aiobale.enums import ChatType, ListLoadMode, PeerType, SendType
 from aiobale.exceptions import AiobaleError
 from aiobale.methods import (
+    BaleMethod,
     GetFullGroup,
     GetMessageReactionsList,
     GetMessagesReactions,
@@ -61,7 +63,7 @@ from .models import (
     parse_user,
 )
 from .session import BaleError, BaleSession, NoAnswer
-from .wire import WireError
+from .wire import Message, WireError
 
 log = logging.getLogger(__name__)
 
@@ -189,13 +191,7 @@ class BaleUser:
         call = LoadHistory(
             peer=_wire(peer), offset_date=before, load_mode=ListLoadMode.BACKWARD, limit=limit
         )
-        found = []
-        for raw in (await self._read(call)).subs(1):
-            try:
-                found.append(parse_message(raw))
-            except WireError:
-                log.warning("Skipped a Bale message that could not be read")
-        return found
+        return [parse_message(raw) for raw in (await self._read(call)).subs(1)]
 
     async def messages_since(
         self, peer: Peer, since: int, cap: int
@@ -298,7 +294,7 @@ class BaleUser:
         except _TRANSFER_ERRORS as error:
             raise NoAnswer(type(error).__name__) from None
 
-    async def _read(self, call):
+    async def _read(self, call: BaleMethod[Any]) -> Message:
         try:
             return await self.session.call(call)
         except WireError:
@@ -371,18 +367,17 @@ def media_content(
         "voice": lambda: DocumentsExt(voice=VoiceExt(duration=millis)),
         "audio": lambda: DocumentsExt(audio=AudioExt(duration=millis)),
     }.get(media.kind)
-    return MessageContent(
-        document=DocumentMessage(
-            file_id=media.file_id,
-            access_hash=media.access_hash,
-            size=media.size,
-            name=media.name,
-            mime_type=media.mime,
-            caption=MessageCaption(content=caption) if caption else None,
-            ext=ext() if ext else None,
-        )
+    document = DocumentMessage(
+        file_id=media.file_id,
+        access_hash=media.access_hash,
+        size=media.size,
+        name=media.name,
+        mime_type=media.mime,
+        caption=MessageCaption(content=caption) if caption else None,
     )
+    document.ext = ext() if ext else None  # aiobale's constructor hint wrongly asks for a dict
+    return MessageContent(document=document)
 
 
 def _wire(peer: Peer) -> WirePeer:
-    return WirePeer(type=peer.type, id=peer.id)
+    return WirePeer(type=PeerType(peer.type), id=peer.id)

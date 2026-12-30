@@ -17,6 +17,7 @@ from bale_inbox.telegram import TEXT_LIMIT, utf16
 async def copied(world, peer, name: str, text: str):
     stored = await world.bale.write(peer, SARA.id, text)
     await eventually(lambda: any(text in line for line in world.telegram.chat(name)))
+    await world.delivered()  # Telegram has the copy a moment before the bridge records it
     return stored
 
 
