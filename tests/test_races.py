@@ -409,18 +409,23 @@ async def test_late_history_does_not_cause_a_second_send(world, monkeypatch):
     world.bale.lose_answers = 1
     # Hide the stored message for exactly one lookup. Advance the retry
     # without depending on the test process waking up before SETTLE.
-    find = world.user.find_message
+    send, find = world.user.send, world.user.find_message
     postpone = world.bridge._check_later
     lookups = []
 
+    async def hidden_send(peer, chat_type, message_id, *rest):
+        # Background sync also reads history, including during reconnect.
+        world.bale.hidden.add(message_id)
+        return await send(peer, chat_type, message_id, *rest)
+
     async def delayed_history(peer, message_id, since):
-        lookups.append(message_id)
-        if len(lookups) == 1:
-            world.bale.hidden.add(message_id)
-        try:
-            return await find(peer, message_id, since)
-        finally:
+        if lookups:
             world.bale.hidden.discard(message_id)
+        result = await find(peer, message_id, since)
+        lookups.append(result)
+        return result
+
+    monkeypatch.setattr(world.user, "send", hidden_send)
 
     def retry_soon(item, delay):
         assert 0 < delay <= bridge.SETTLE
@@ -430,7 +435,8 @@ async def test_late_history_does_not_cause_a_second_send(world, monkeypatch):
     monkeypatch.setattr(world.bridge, "_check_later", retry_soon)
     message = world.telegram.send(topic, "once")
     await eventually(lambda: world.telegram.reactions.get(message) == "👍", 15)
-    assert lookups == [world.bale.sends[0][2]] * 2
+    await eventually(lambda: len(lookups) == 2, 15)
+    assert len(lookups) == 2 and lookups[0] is None and lookups[1] is not None
     assert len(world.bale.sends) == 1
 
 
